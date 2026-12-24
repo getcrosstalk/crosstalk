@@ -29,6 +29,8 @@ const FILE_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "people.rs"]
+mod people;
 #[path = "rooms.rs"]
 mod rooms;
 #[path = "site.rs"]
@@ -99,6 +101,7 @@ pub fn open_db(data: &Path) -> Result<Connection> {
     db.execute_batch(accounts::SCHEMA)?;
     db.execute_batch(rooms::SCHEMA)?;
     rooms::upgrade(&db)?;
+    people::upgrade(&db)?;
     Ok(db)
 }
 
@@ -127,6 +130,7 @@ pub fn revoke(data: &Path, name: &str) -> Result<bool> {
     let b = db.execute("DELETE FROM invites WHERE name=?1", [name])?;
     let c = accounts::forget(&db, name)?;
     rooms::forget(&db, name)?;
+    people::forget(&db, name)?;
     Ok(a + b + c > 0)
 }
 
@@ -174,6 +178,7 @@ fn router(data: &Path) -> Result<Router> {
         .route("/api/files", post(upload))
         .route("/api/files/{id}", get(download))
         .merge(accounts::routes())
+        .merge(people::routes())
         .merge(rooms::routes())
         .merge(site::routes())
         .with_state(hub))
@@ -218,13 +223,6 @@ fn user_for(hub: &Hub, headers: &HeaderMap) -> Result<String, Fail> {
         .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "this token is not valid (revoked?)"))
 }
 
-fn all_users(hub: &Hub) -> Result<Vec<String>, Fail> {
-    let db = hub.db.lock().unwrap();
-    let mut st = db.prepare("SELECT name FROM users ORDER BY name")?;
-    let names = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    Ok(names)
-}
-
 /// The landing page's paintings (Met Open Access, public domain), built into the program.
 async fn art(UrlPath(name): UrlPath<String>) -> Result<Response, Fail> {
     let data: &'static [u8] = match name.as_str() {
@@ -263,12 +261,13 @@ struct Join {
 }
 
 async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Value>, Fail> {
-    let db = hub.db.lock().unwrap();
-    let name: String = db
+    let mut db = hub.db.lock().unwrap();
+    let db = db.transaction()?;
+    let (name, inviter, room): (String, String, String) = db
         .query_row(
-            "DELETE FROM invites WHERE code=?1 AND expires>=?2 RETURNING name",
+            "DELETE FROM invites WHERE code=?1 AND expires>=?2 RETURNING name,inviter,room",
             params![sha256_hex(&req.code), now()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or_else(|| fail(StatusCode::FORBIDDEN, "this invite is used, expired or wrong"))?;
@@ -277,20 +276,23 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
         "INSERT OR REPLACE INTO users(name,token,created) VALUES(?1,?2,?3)",
         params![name, sha256_hex(&token), now()],
     )?;
+    people::welcome(&db, &name, &inviter, &room)?;
+    db.commit()?;
     Ok(Json(json!({ "name": name, "token": token })))
 }
 
 /// Friends, then rooms as "#name" entries, which every bridge already passes on.
 async fn who(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Vec<Value>>, Fail> {
     let me = user_for(&hub, &headers)?;
-    let names = all_users(&hub)?;
-    let joined = rooms::of(&hub.db.lock().unwrap(), &me)?;
+    let (names, joined) = {
+        let db = hub.db.lock().unwrap();
+        (people::visible(&db, &me)?, rooms::of(&db, &me)?)
+    };
     let conns = hub.conns.lock().unwrap();
     let online = |n: &String| conns.contains_key(n);
     let listening = |n: &String| conns.get(n).is_some_and(|c| c.listening);
     let mut out: Vec<Value> = names
         .iter()
-        .filter(|n| **n != me)
         .map(|n| json!(Peer { name: n.clone(), online: online(n), listening: listening(n) }))
         .collect();
     out.extend(joined.iter().map(|r| {
@@ -314,17 +316,24 @@ fn check_rate(hub: &Hub, who: &str) -> Result<(), Fail> {
 
 /// Who a message addressed to `to` should reach, split into online and offline.
 fn recipients(hub: &Hub, me: &str, to: &str) -> Result<(Vec<String>, Vec<String>), Fail> {
-    let names = all_users(hub)?;
+    let db = hub.db.lock().unwrap();
     let targets: Vec<String> = if let Some(room) = to.strip_prefix('#') {
-        rooms::others(&hub.db.lock().unwrap(), room, me)?
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("you are not in a room called {to:?}")))?
-    } else if to == "all" {
-        names.into_iter().filter(|n| n != me).collect()
-    } else if to != me && names.iter().any(|n| n == to) {
-        vec![to.to_string()]
+        let mut names =
+            rooms::others(&db, room, me)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("you are not in a room called {to:?}")))?;
+        let hidden = people::hidden(&db, me)?;
+        names.retain(|n| !hidden.contains(n));
+        names
     } else {
-        return Err(fail(StatusCode::NOT_FOUND, format!("there is nobody else called {to:?}")));
+        let mut names = people::visible(&db, me)?;
+        if to != "all" {
+            names.retain(|n| n == to);
+            if names.is_empty() {
+                return Err(fail(StatusCode::NOT_FOUND, format!("you have no contact called {to:?}")));
+            }
+        }
+        names
     };
+    drop(db);
     let conns = hub.conns.lock().unwrap();
     Ok(targets.into_iter().partition(|n| conns.contains_key(n)))
 }
@@ -454,7 +463,10 @@ async fn download(State(hub): State<App>, headers: HeaderMap, UrlPath(id): UrlPa
         .lock()
         .unwrap()
         .query_row(
-            "SELECT id,name FROM files WHERE id=?1 AND ts>=?2 AND (sender=?3 OR recipient=?3 OR recipient='all'\n                 OR recipient IN (SELECT '#'||room FROM members WHERE name=?3))",
+            "SELECT id,name FROM files WHERE id=?1 AND ts>=?2 AND (sender=?3 OR recipient=?3
+                 OR (recipient='all' AND sender IN (SELECT b FROM contacts WHERE a=?3 UNION
+                     SELECT o.name FROM members o JOIN members m ON m.room=o.room WHERE m.name=?3))
+                 OR recipient IN (SELECT '#'||room FROM members WHERE name=?3))",
             params![id, now().saturating_sub(FILE_TTL_SECS), me],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -487,8 +499,11 @@ async fn history(State(hub): State<App>, headers: HeaderMap, Query(q): Query<His
     let db = hub.db.lock().unwrap();
     let mut st = db.prepare(
         "SELECT id,ts,sender,recipient,text,reply_to,file_id,file_name,file_size FROM messages
-         WHERE ((sender=?1 AND recipient NOT LIKE '#%') OR recipient=?1 OR recipient='all'\n           OR recipient IN (SELECT '#'||room FROM members WHERE name=?1)) AND (?2 IS NULL OR sender=?2 OR recipient=?2)
+         WHERE ((sender=?1 AND recipient NOT LIKE '#%') OR recipient=?1
+           OR (recipient='all' AND instr(','||delivered||',', ','||?1||','))
+           OR recipient IN (SELECT '#'||room FROM members WHERE name=?1)) AND (?2 IS NULL OR sender=?2 OR recipient=?2)
            AND NOT (?4 AND recipient LIKE '#%')
+           AND sender NOT IN (SELECT whom FROM blocks WHERE who=?1 UNION SELECT who FROM blocks WHERE whom=?1)
          ORDER BY id DESC LIMIT ?3",
     )?;
     let mut msgs: Vec<Msg> = st

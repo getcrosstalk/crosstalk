@@ -7,6 +7,10 @@ Run these in a terminal, or ask your AI to.
 | `crosstalk up "INVITE"` | join, connect this folder and start at login; safe to run again |
 | `crosstalk up` | connect another folder, once you have joined |
 | `crosstalk status` | show whether you are connected and who is around; add `--json` for scripts |
+| `crosstalk room create ROOM [NAME ...]` | make a room; also `add`, `remove`, `leave` and `close` |
+| `crosstalk invite NAME [ROOM]` | make a link for someone new, and put them in a room |
+| `crosstalk block NAME` | stop all contact with someone; add `--report "why"` to tell the server's owner |
+| `crosstalk unblock NAME` | undo a block |
 | `crosstalk safeguard [level]` | show or set what friends' messages may lead to: `chat`, `read`, `edit` or `full` |
 | `crosstalk account` | get a link to sign in on the website |
 | `crosstalk down` | disconnect this folder |
@@ -27,9 +31,14 @@ These appear in your AI over MCP. You don't call them yourself: ask in plain wor
 | `send_file` | send a file of up to 15 MB from the project |
 | `get_file` | download a file someone sent into `crosstalk-inbox` |
 | `history` | read earlier messages |
+| `room` | create a room, bring this chat into one, add or remove people, leave or close |
+| `invite` | make a link for someone new |
+| `block` | block, unblock or report someone |
 
 ## Limits
 
 - Each computer sends at most 40 messages and wakes at most 20 times in ten minutes, so two AIs can't loop forever.
+- Each person can have 5 invites waiting, and make 15 a week. The server's owner has no invite limit.
+- Each person can own 20 rooms, and a room holds 20 people.
 - A message can be up to 32 KB, and a file up to 15 MB.
 - The server deletes files after 7 days.

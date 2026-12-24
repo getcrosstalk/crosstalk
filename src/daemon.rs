@@ -101,7 +101,7 @@ fn may_send(b: &Bridge, session: &str, to: &str) -> Result<(), Fail> {
     let why = match (room_of(&i.seats, session), to.strip_prefix('#')) {
         (mine, theirs) if mine == theirs => return Ok(()),
         (Some(mine), _) => format!("this chat belongs to the room #{mine} and can only send there. Tell your user to use another chat for {to:?}"),
-        (None, _) => format!("this chat is not the one chosen for {to}. Your user can choose a chat for each room on the Crosstalk website"),
+        (None, _) => format!("this chat is not the one chosen for {to}. If your user wants this chat in that room, call `room` with action \"use\""),
     };
     Err(Fail(StatusCode::FORBIDDEN, why))
 }
@@ -191,6 +191,7 @@ pub async fn run() -> Result<()> {
         .route("/watch", post(watch_route))
         .route("/urgent", post(urgent))
         .route("/open", post(open))
+        .route("/manage", post(manage))
         .route("/unwatch", post(unwatch))
         .route(
             "/quit",
@@ -262,11 +263,19 @@ async fn connect(b: &App) -> Result<()> {
                             let mut i = b.inbox.lock().unwrap();
                             // Unread messages of a room this person has left.
                             i.items.retain(|x| x.msg.to.strip_prefix('#').is_none_or(|room| seats.contains_key(room)));
+                            let new: Vec<String> = seats
+                                .iter()
+                                .filter(|(room, s)| s.session.is_none() && valid_name(room) && !i.seats.contains_key(*room))
+                                .map(|(room, _)| room.clone())
+                                .collect();
                             i.seats = seats;
                             persist(&i)?;
                             report(b, &mut i);
                             drop(i);
                             b.changed.send_modify(|v| *v += 1);
+                            for room in new {
+                                notify(&format!("You are in the room {room}. Ask your AI to use it."));
+                            }
                         }
                         if let Ok(msg) = serde_json::from_value::<Msg>(v["msg"].clone()) {
                             let id = msg.id;
@@ -435,7 +444,12 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
     check(&b, &h)?;
     let mut people = hub_json(b.http.get(format!("{}/api/who", b.cfg.hub)), &b.cfg.token).await?;
     let Some(session) = q.session else { return Ok(Json(json!({ "you": b.cfg.name, "people": people }))) };
-    let room = room_of(&b.inbox.lock().unwrap().seats, &session).map(|r| format!("#{r}"));
+    let (room, waiting) = {
+        let i = b.inbox.lock().unwrap();
+        let mut empty: Vec<String> = i.seats.iter().filter(|(_, s)| s.session.is_none()).map(|(r, _)| format!("#{r}")).collect();
+        empty.sort();
+        (room_of(&i.seats, &session).map(|r| format!("#{r}")), empty)
+    };
     let Some(list) = people.as_array_mut() else { return Ok(Json(people)) };
     let members = list.iter().find(|p| p["name"].as_str() == room.as_deref()).map(|r| r["members"].clone());
     list.retain(|p| {
@@ -444,7 +458,7 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
     });
     Ok(Json(match room {
         Some(room) => json!({ "you": b.cfg.name, "room": room, "people": people }),
-        None => json!({ "you": b.cfg.name, "people": people }),
+        None => json!({ "you": b.cfg.name, "people": people, "rooms_without_a_chat": waiting }),
     }))
 }
 
@@ -757,6 +771,68 @@ async fn watch_route(State(b): State<App>, h: HeaderMap, Json(q): Json<Watch>) -
             return Ok(Json(json!({ "senders": [] })));
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Manage {
+    /// What to change, as the end of a hub address.
+    what: String,
+    body: Value,
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    folder: String,
+    /// Give the room in `body` this chat.
+    #[serde(default)]
+    here: bool,
+}
+
+/// Rooms and people, changed by this person's AI. The hub decides what is
+/// allowed, and takes no permission level from here.
+async fn manage(State(b): State<App>, h: HeaderMap, Json(mut q): Json<Manage>) -> Result<Json<Value>, Fail> {
+    check(&b, &h)?;
+    const ALLOWED: [&str; 7] =
+        ["rooms/create", "rooms/choose", "rooms/add", "rooms/remove", "rooms/close", "people/add", "people/block"];
+    if !ALLOWED.contains(&q.what.as_str()) {
+        return Err(Fail(StatusCode::BAD_REQUEST, "unknown change".into()));
+    }
+    if q.here {
+        if q.session.is_empty() {
+            return Err(Fail(StatusCode::CONFLICT, "Crosstalk can't tell which chat this is. Your user can choose it on the website".into()));
+        }
+        q.body["session"] = json!(session_tag(&q.session));
+        let mut i = b.inbox.lock().unwrap();
+        i.saw(&q.session, &q.folder);
+        report(&b, &mut i);
+    }
+    // Leaving a room means removing yourself.
+    if q.what == "rooms/remove" && q.body["name"].is_null() {
+        q.body["name"] = json!(b.cfg.name);
+    }
+    let mut changed = b.changed.subscribe();
+    let mut tries = 0;
+    let done = loop {
+        let req = b.http.post(format!("{}/api/{}", b.cfg.hub, q.what)).json(&q.body);
+        match hub_json(req, &b.cfg.token).await {
+            // The hub may not have heard about this chat yet.
+            Err(Fail(StatusCode::GONE, _)) if tries < 10 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            other => break other?,
+        }
+    };
+    if q.here {
+        // The seat arrives on the other connection. Wait, so this chat can send straight away.
+        let room = q.body["room"].as_str().unwrap_or("").to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while room_of(&b.inbox.lock().unwrap().seats, &q.session) != Some(room.as_str()) {
+            if tokio::time::timeout_at(deadline, changed.changed()).await.is_err() {
+                return Err(Fail(StatusCode::GATEWAY_TIMEOUT, "the room is set, but this computer has not heard back yet; try again shortly".into()));
+            }
+        }
+    }
+    Ok(Json(done))
 }
 
 /// Agents without hooks say they are open this way, so a room can use them too.

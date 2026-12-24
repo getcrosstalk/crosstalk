@@ -5,7 +5,7 @@ Start with `crosstalk status`. It shows whether this computer is connected.
 ## My friend didn't get my message
 
 - **They were offline.** Messages to someone offline are dropped, and your AI is told. Send it again when they are back.
-- **They haven't picked a chat for the room.** The message waits on their computer until they do.
+- **They have no chat in the room.** The message waits on their computer until they open a new chat and say "use the Crosstalk room" with its name.
 - **Their chat didn't wake.** Only Claude Code wakes, and the chat has to be open.
 
 ## Crosstalk's tools don't show up
@@ -22,6 +22,11 @@ setup can't use it.
 | `this is your home folder` | Run it again inside a project folder. |
 | `can't be reached yet` | Wait ten seconds, then run `crosstalk status`. |
 | `checksum does not match` | Stop, and tell whoever runs the server. |
+
+## I can't see someone
+
+You only see your contacts. Send them an invite, made for any name. If they already use Crosstalk, opening it
+on the website connects the two of you, and they keep their own name.
 
 ## My AI won't do what a friend asked
 

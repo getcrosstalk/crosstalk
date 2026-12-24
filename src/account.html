@@ -27,8 +27,10 @@ button,input,select{font:inherit;color:inherit}
 .btn:disabled{opacity:.45;cursor:default}
 @media(hover:hover){.btn:not(:disabled):hover{background:#3c3a30;transform:translateY(-1px)}.btn.soft:hover{background:#c8c6c0!important}.btn.text:hover{background:none!important;color:var(--ink)}}
 .btn:not(:disabled):active{transform:translateY(1px) scale(.985);transition-duration:.08s}
-input{width:100%;min-height:48px;padding:0 14px;border:1px solid #bdbbb3;border-radius:12px;background:#fff}
-input::placeholder{color:#6c6a5f;opacity:1}
+#dialog p+form{margin-top:14px}
+textarea{font:inherit;color:inherit;padding:12px 14px!important;resize:vertical}
+input,textarea{width:100%;min-height:48px;padding:0 14px;border:1px solid #bdbbb3;border-radius:12px;background:#fff}
+input::placeholder,textarea::placeholder{color:#6c6a5f;opacity:1}
 .panel{background:var(--paper);border-radius:22px;padding:28px}
 
 .wrap{width:min(1080px,100% - 48px);margin-inline:auto}
@@ -300,12 +302,10 @@ function roomPage(r) {
     people.append(chip);
   }
   const rest = me.people.filter(p => !r.members.some(m => m.name === p.name));
-  if (rest.length) {
-    const add = el("select", { className: "person", onchange: act(async () => { await api("/api/rooms/add", { room: r.name, name: add.value }); await refresh(); }) },
-      el("option", { value: "", textContent: "Add a friend" }), ...rest.map(p => el("option", { value: p.name, textContent: p.name })));
-    add.setAttribute("aria-label", "Add a friend to " + r.name);
-    people.append(add);
-  }
+  const add = el("select", { className: "person", onchange: act(async () => { if (add.value === "*") { add.value = ""; return inviteFriend(r.name); } await api("/api/rooms/add", { room: r.name, name: add.value }); await refresh(); }) },
+      el("option", { value: "", textContent: "Add a friend" }), ...rest.map(p => el("option", { value: p.name, textContent: p.name })), el("option", { value: "*", textContent: "Invite someone new…" }));
+  add.setAttribute("aria-label", "Add a friend to " + r.name);
+  people.append(add);
   const unread = me.computer.unread?.[r.name] || 0;
   const need = chatOf(r) ? null : (unread ? waiting(unread) + ". " : "") + "Choose a chat to bring this room to life.";
   return [
@@ -338,14 +338,24 @@ function homePage() {
   const direct = me.computer.unread?.[""] || 0;
   const spare = (me.computer.sessions || []).some(s => s.room === null);
   const friends = me.people.map(p => el("li", {}, dot(p), el("b", { textContent: p.name }), el("span", { className: "muted", textContent: { listening: "AI listening", online: "Online", offline: "Offline" }[state(p)] }),
-    me.owner ? sure("Remove", "Remove and disconnect them?", async () => { await api("/api/people/remove", { name: p.name }); await refresh(); }) : null));
+    button("Block", () => blockPerson(p.name), "btn text")));
+  const blocked = me.blocked.map(n => el("li", {}, el("b", { textContent: n }), el("span", { className: "muted", textContent: "Blocked" }),
+    button("Unblock", act(async () => { await api("/api/people/block", { name: n, undo: true }); await refresh(); }), "btn text")));
+  const removal = n => sure("Remove", "Remove from the server?", async () => { await api("/api/people/remove", { name: n }); await refresh(); });
+  const everyone = me.owner ? [...me.people.map(p => p.name), ...me.others].sort() : [];
+  const reports = (me.reports || []).map(r => el("li", {}, el("b", { textContent: r.about }),
+    el("span", { className: "muted", textContent: `${r.by}, ${new Date(r.ts * 1000).toLocaleDateString()}: ${r.reason}` }),
+    button("Dismiss", act(async () => { await api("/api/reports/settle", { id: r.id }); await refresh(); }), "btn text")));
   return [
     el("div", { className: "title" }, el("h1", { textContent: "Rooms" }), me.people.length ? button("New room", () => { location.hash = "new"; }) : null),
     direct && !spare ? el("div", { className: "panel notice" }, el("p", { textContent: `${waiting(direct)} outside your rooms. Open a chat that isn't in a room to read ${direct === 1 ? "it" : "them"}.` })) : null,
     el("div", { className: "rooms" }, ...rooms,
       rooms.length ? null : el("p", { className: "muted", textContent: me.people.length ? "No rooms yet. Make one to put your AIs in touch." : "Invite a friend first, then make a room with them." })),
-    el("div", { className: "title" }, el("h2", { textContent: "Friends" }), me.owner ? button("Invite a friend", inviteFriend, "btn soft") : null),
-    el("ul", { className: "friends" }, ...friends, friends.length ? null : el("li", { className: "muted", textContent: "Nobody else has joined yet." })),
+    el("div", { className: "title" }, el("h2", { textContent: "Friends" }), button("Invite a friend", () => inviteFriend(), "btn soft")),
+    el("ul", { className: "friends" }, ...friends, friends.length ? null : el("li", { className: "muted", textContent: "Nobody yet. Invite someone to get started." }), ...blocked),
+    ...(reports.length ? [el("div", { className: "title" }, el("h2", { textContent: "Reports" })), el("ul", { className: "friends" }, ...reports)] : []),
+    ...(everyone.length ? [el("div", { className: "title" }, el("h2", { textContent: "Everyone on this server" })),
+      el("ul", { className: "friends" }, ...everyone.map(n => el("li", {}, el("b", { textContent: n }), removal(n))))] : []),
   ];
 }
 
@@ -433,6 +443,18 @@ addEventListener("hashchange", () => { if (me) draw(); });
 
 async function refresh() { me = await api("/api/me"); draw(); }
 
+/** Someone who already uses Crosstalk opened a friend's invite. */
+async function useInvite() {
+  if (!invite || !me.joined) return;
+  const code = invite;
+  invite = null; sessionStorage.removeItem("invite");
+  try {
+    const { contact } = await api("/api/people/accept", { code });
+    await refresh();
+    toast("You and " + contact + " can now reach each other");
+  } catch { /* Their own setup link, or one used before. */ }
+}
+
 function show(title, ...body) {
   $("dialog").replaceChildren(el("h2", { textContent: title }), ...body);
   if (!$("dialog").open) $("dialog").showModal();
@@ -449,17 +471,28 @@ Invite: ${link}
 The invite works once and is private, so don't share it or put it in a file.`, "Copied. Paste it to your AI in your project folder.");
 }
 
-function inviteFriend() {
+function blockPerson(name) {
+  const why = el("textarea", { rows: 3, maxLength: 1500, placeholder: "What happened? (only if you want to report it)" });
+  why.setAttribute("aria-label", "What happened");
+  show("Block " + name + "?", el("p", { textContent: "You won't see each other or get each other's messages, in rooms too. You can undo this." }),
+    el("form", { onsubmit: act(async () => {
+      await api("/api/people/block", { name, report: why.value.trim() || null });
+      $("dialog").close(); await refresh();
+      toast(name + (why.value.trim() ? " is blocked and reported" : " is blocked"));
+    }) }, why, el("div", { className: "foot" }, el("button", { className: "btn", textContent: "Block" }), done())));
+}
+
+function inviteFriend(room = "") {
   const name = el("input", { placeholder: "Their name, such as sam", required: true, pattern: "[a-z0-9_\\-]{1,24}", title: "Lowercase letters, numbers, - or _" });
   const email = el("input", { type: "email", placeholder: "Their Google email (optional)" });
   name.setAttribute("aria-label", "Their name"); email.setAttribute("aria-label", "Their Google email");
   show("Invite a friend", el("form", { onsubmit: act(async () => {
-    const { link } = await api("/api/people/add", { name: name.value, email: email.value });
+    const { link } = await api("/api/people/add", { name: name.value, email: email.value, room });
     await refresh();
-    if (link) show("Invite for " + name.value, el("p", { textContent: "Send this link to them privately. It works once and lasts seven days." }), el("pre", { textContent: link }),
+    if (link) show("Invite for " + name.value, el("p", { textContent: "Send this link to them privately. It works once and lasts seven days." + (room ? " It also puts them in " + room + "." : "") }), el("pre", { textContent: link }),
       el("div", { className: "foot" }, button("Copy link", () => copy(link, "Link copied")), done()));
     else { $("dialog").close(); toast(name.value + " can now sign in with that email"); }
-  }) }, name, email, el("div", { className: "foot" }, el("button", { className: "btn", textContent: "Make invite" }), done())));
+  }) }, name, me.owner ? email : null, el("div", { className: "foot" }, el("button", { className: "btn", textContent: "Make invite" }), done())));
 }
 $("account").onclick = () => show(me.name, el("p", { className: "muted", textContent: "Signed in as " + me.email }),
   el("div", { className: "foot" },
@@ -477,6 +510,7 @@ async function load() {
   // With friends but no rooms, making one is the whole job.
   if (!me.rooms.length && me.people.length && me.computer.online && me.computer.limit && !location.hash) history.replaceState(null, "", "#new");
   draw();
+  useInvite();
   if (!polling) { polling = true; setTimeout(poll, 4000); }
 }
 async function poll() {

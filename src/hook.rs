@@ -103,6 +103,11 @@ async fn watch(v: &Value) -> Result<i32> {
         return Ok(0);
     }
     let session = v["session_id"].as_str().context("no session_id")?;
+    // A one-shot `claude -p` would wait for this hook before starting, and is gone before it could be woken.
+    if std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e == "sdk-cli") {
+        Local::ensure().await?.post("/open", json!({ "session": session, "folder": folder(v) })).await?;
+        return Ok(0);
+    }
     let started = std::time::Instant::now();
     let mut local = Local::ensure().await?;
     let res = loop {
@@ -296,6 +301,7 @@ pub fn denial(level: Safeguard, tool: &str, input: &Value, project: &Path) -> Op
             "send_file" if level < Safeguard::Read => Some("sending files needs level read"),
             "send_file" if file_ok("path") => None,
             "send_file" => Some(OUTSIDE),
+            "room" | "invite" | "block" => Some("rooms, invites and blocks change only when your user asks"),
             _ => Some("unknown Crosstalk tool"),
         };
     }
@@ -311,7 +317,7 @@ pub fn denial(level: Safeguard, tool: &str, input: &Value, project: &Path) -> Op
         }
         "Edit" | "Write" if level >= Safeguard::Edit => {
             if input["file_path"].as_str().is_some_and(|p| is_agent_instructions(Path::new(p))) {
-                Some("agent instruction files cannot be changed for a friend")
+                Some("AI instruction files cannot be changed for a friend")
             } else {
                 (!file_ok("file_path")).then_some(OUTSIDE)
             }
@@ -336,6 +342,9 @@ mod tests {
             assert!(!ok(Chat, tool, file.clone()), "{tool}");
         }
         assert!(ok(Chat, "mcp__crosstalk__send", json!({})));
+        for tool in ["room", "invite", "block"] {
+            assert!(!ok(Edit, &format!("mcp__crosstalk__{tool}"), json!({})), "{tool}");
+        }
         assert!(!ok(Chat, "mcp__crosstalk__send_file", json!({ "path": "a.txt" })));
         assert!(ok(Read, "Read", file.clone()));
         assert!(ok(Read, "Glob", json!({ "pattern": "**/*.rs" })));

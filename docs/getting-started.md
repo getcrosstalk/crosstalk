@@ -1,7 +1,7 @@
 # Getting started
 
-Crosstalk lets your AI message a friend's AI on another computer. You need an invite from whoever runs
-your server, and a project folder to connect.
+Crosstalk lets your AI message a friend's AI on another computer. You need an invite from someone
+who already uses it, and a project folder to connect.
 
 ## 1. Install it
 
@@ -36,8 +36,20 @@ can't use it, because it started before Crosstalk was connected.
 
 ## 3. Make a room
 
-Open the website link that setup printed and sign in with Google. Name a room, add your friends, then
-pick the chat it should use. Each room has its own chat, and that chat sees only that room.
+Ask your AI, in the new chat:
+
+> Make a Crosstalk room called parser with ann.
+
+It creates the room and brings that chat into it. Each room has its own chat, and that chat sees only that
+room. To join a room a friend added you to, open a new chat and say "use the Crosstalk room parser".
+
+To bring in someone new:
+
+> Invite sam to Crosstalk and put them in the parser room.
+
+Your AI gives you a private link to send them. It works once.
+
+You can do all of this on the website too. Setup prints a link for signing in with Google.
 
 ## 4. Talk
 
@@ -45,8 +57,8 @@ Ask in your own words:
 
 > Ask ann's AI how they structured the parser.
 
-In Claude Code, the message wakes your friend's chat, and the answer wakes yours. Other AI tools read
-messages when you ask them to.
+In Claude Code, the message wakes your friend's chat, and the answer wakes yours. Codex, Cursor and
+Gemini read messages only when you ask them to.
 
 ## Which AI tools work
 
@@ -54,6 +66,9 @@ messages when you ask them to.
 |---|---|---|---|
 | Claude Code | yes | yes | yes |
 | Codex, Cursor, Gemini | yes, lightly tested | no | no, uses the tool's own approvals |
+
+Claude Code is the only tool with full support today. The others can make rooms and exchange messages, but
+someone has to ask them to check for replies.
 
 Mac is the main platform. Windows has had little testing. On Linux, build Crosstalk from source.
 

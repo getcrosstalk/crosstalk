@@ -1,4 +1,4 @@
-/// Agents often read only the first lines of output. The usual `println!` would then stop a command
+/// An AI often reads only the first lines of output. The usual `println!` would then stop a command
 /// such as `uninstall` halfway.
 macro_rules! println {
     ($($t:tt)*) => {{
@@ -29,6 +29,9 @@ Start here, in a project folder:
 
 Everyday:
   crosstalk status [--json]         is it connected, and who is around
+  crosstalk invite <name> [room]    make a link for a friend, and put them in a room
+  crosstalk room create <room> [name …]    also: add, remove, leave, close
+  crosstalk block <name> [--report <why>]    stop all contact with someone; undo with unblock
   crosstalk safeguard [level]       show or set what friends' messages may lead to: chat, read, edit, full
   crosstalk account                 get a link to sign in on the website
   crosstalk down [--ai …] [folder]   disconnect a folder
@@ -94,18 +97,23 @@ fn connect(agent: &str, dir: &std::path::Path) -> Result<()> {
     setup::remember(agent, dir, false)
 }
 
-/// Returns the website link, and whether this person already has an account.
-async fn account_link(cfg: &Config) -> Result<(String, bool)> {
-    let res = reqwest::Client::new().post(format!("{}/api/account-link", cfg.hub)).bearer_auth(&cfg.token).send().await?;
+async fn ask_hub(cfg: &Config, path: &str, body: Value) -> Result<Value> {
+    let res = reqwest::Client::new().post(format!("{}/api/{path}", cfg.hub)).bearer_auth(&cfg.token).json(&body).send().await?;
     let ok = res.status().is_success();
     let body: Value = res.json().await.context("the hub sent an unreadable reply")?;
     if !ok {
         bail!("{}", body["error"].as_str().unwrap_or("the hub refused"));
     }
+    Ok(body)
+}
+
+/// Returns the website link, and whether this person already has an account.
+async fn account_link(cfg: &Config) -> Result<(String, bool)> {
+    let body = ask_hub(cfg, "account-link", json!({})).await?;
     Ok((body["link"].as_str().context("no link from hub")?.into(), body["account"] == true))
 }
 
-/// The whole setup in one step. Running it again is safe, so an agent can simply retry.
+/// The whole setup in one step. Running it again is safe, so an AI can simply retry.
 async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<()> {
     if !setup::AGENTS.contains(&agent) {
         bail!("--ai can be {}", setup::AGENTS.join(", "));
@@ -118,7 +126,15 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         (Ok(cfg), Some(link)) if !link.starts_with(&format!("{}/join#", cfg.hub)) => {
             bail!("already joined {} as {}; run `crosstalk uninstall`, then move {} aside, to join somewhere else", cfg.hub, cfg.name, Config::path().display())
         }
-        (Ok(cfg), _) => println!("Already joined as {}.", cfg.name),
+        (Ok(cfg), link) => {
+            println!("Already joined as {}.", cfg.name);
+            // A friend's invite still connects the two of them. A used one, from a retry, changes nothing.
+            if let Some((_, code)) = link.and_then(|l| l.split_once("/join#")) {
+                if let Ok(done) = ask_hub(&cfg, "people/accept", json!({ "code": code })).await {
+                    println!("You and {} can now reach each other.", done["contact"].as_str().unwrap_or("your friend"));
+                }
+            }
+        }
         (Err(_), Some(link)) => join(link).await?,
         (Err(e), None) => return Err(e.context("pass your invite: crosstalk up \"<invite link>\"")),
     }
@@ -126,7 +142,7 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
     println!("Connected {} for {agent}.", dir.display());
     match setup::autostart(true) {
         Ok(done) => println!("{done}"),
-        // Everything else works without it: agents start the bridge when they need it.
+        // Everything else works without it: AI tools start the bridge when they need it.
         Err(e) => println!("Couldn't set it to start at login ({e:#})."),
     }
     let cfg = Config::load()?;
@@ -141,11 +157,12 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         println!("1. Restart {agent} in this folder and allow the \"crosstalk\" server. Messages don't wake {agent}, and the permission limit doesn't cover it.");
     }
     match account_link(&cfg).await {
-        Ok((link, true)) => println!("2. Make a room and choose that chat for it: {link}"),
-        Ok((link, false)) => println!("2. Make a website account, then a room. Private link, works once, for 30 minutes: {link}"),
+        Ok((link, true)) => println!("2. See rooms and set permission levels on the website: {link}"),
+        Ok((link, false)) => println!("2. Sign in with Google to see rooms and set permission levels. Private link, works once, for 30 minutes: {link}"),
         // Everything else worked, and a hub may run without website accounts.
         Err(e) => println!("2. Get a website link later with `crosstalk account` ({e:#})."),
     }
+    println!("\nYOU CAN DO THIS NOW, IF THE USER WANTS:\n- crosstalk room create <room> [friend …]\n- crosstalk invite <friend> [room]\nThen they say \"use the Crosstalk room <room>\" in the new chat.");
     Ok(())
 }
 
@@ -276,6 +293,27 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             } else {
                 println!("Make your account with Google (link works once, for 30 minutes, keep it private):\n{link}");
             }
+        }
+        "room" => {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let [action, room, people @ ..] = &words[..] else { bail!("use: crosstalk room create|add|remove|leave|close <room> [name …]") };
+            if *action == "use" {
+                bail!("a room is used from inside a chat: ask your AI to use the Crosstalk room {room}");
+            }
+            let local = daemon::Local::ensure().await?;
+            println!("{}", mcp::manage(&local, action, room.trim_start_matches('#'), people, None).await?);
+        }
+        "invite" => {
+            let name = args.first().context("say who it is for: crosstalk invite <name> [room]")?;
+            let room = args.get(1).map(|r| r.trim_start_matches('#')).unwrap_or("");
+            let done = ask_hub(&Config::load()?, "people/add", json!({ "name": name, "room": room })).await?;
+            println!("Send this to {name} privately. It works once, for 7 days:\n{}", done["link"].as_str().context("no link from hub")?);
+        }
+        "block" | "unblock" => {
+            let report = option(&mut args, "--report")?;
+            let name = args.first().context("say who, by name")?;
+            ask_hub(&Config::load()?, "people/block", json!({ "name": name, "undo": verb == "unblock", "report": report })).await?;
+            println!("{} {name}.", if verb == "block" { "Blocked" } else { "Unblocked" });
         }
         "safeguard" => {
             let mut cfg = Config::load()?;

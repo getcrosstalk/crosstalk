@@ -83,7 +83,7 @@ impl Friend {
         let mut f = Friend { home, project, mcp, input, output, next: 0 };
         let init = f.rpc("initialize", json!({ "protocolVersion": "2025-06-18" }));
         assert_eq!(init["result"]["serverInfo"]["name"], "crosstalk");
-        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 10);
         f
     }
 
@@ -337,6 +337,109 @@ impl Friend {
         let r = self.rpc("tools/call", json!({ "name": tool, "arguments": args, "_meta": meta }));
         r["result"]["content"][0]["text"].as_str().unwrap().to_string()
     }
+}
+
+/// The AI's side of running Crosstalk: rooms, invites and blocks, without the website.
+#[test]
+fn an_ai_runs_rooms_invites_and_blocks() {
+    let root = std::env::temp_dir().join(format!("crosstalk-ai-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    bob.must("who", json!({}));
+    ann.until("online", "bob", true);
+    ann.must("send", json!({ "to": "all", "text": "BEFORE-KIM" }));
+    bob.must("inbox", json!({}));
+
+    // Ann's AI makes a room, sits in it and can talk there at once.
+    let made = ann.must("room", json!({ "action": "create", "room": "den", "people": ["bob"] }));
+    assert!(made.contains("now in #den"), "{made}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bob.must("who", json!({})).contains("rooms_without_a_chat\":[\"#den\"]"));
+    bob.must("room", json!({ "action": "use", "room": "#den" }));
+    assert!(ann.must("send", json!({ "to": "#den", "text": "HELLO-DEN" })).contains("\"delivered\":[\"bob\"]"));
+    assert!(bob.must("inbox", json!({})).contains("HELLO-DEN"));
+    // A chat stays with one room, and a strange room is refused.
+    assert!(ann.tool("room", json!({ "action": "create", "room": "attic" })).1);
+    assert!(bob.tool("room", json!({ "action": "use", "room": "nowhere" })).1);
+    assert!(bob.tool("room", json!({ "action": "close", "room": "den" })).1, "only its owner closes a room");
+
+    // An AI cannot loosen its own limit, even by asking the hub directly.
+    let config: Value = serde_json::from_slice(&std::fs::read(bob.home.join("config.json")).unwrap()).unwrap();
+    let as_bob = |path: &str, body: Value| -> Value {
+        let out = Command::new("curl")
+            .args(["-s", "-H", &format!("authorization: Bearer {}", config["token"].as_str().unwrap()), "-H", "content-type: application/json"])
+            .args(["-d", &body.to_string(), &format!("{}{path}", hub.url)])
+            .output();
+        serde_json::from_str(&ok(out.unwrap())).unwrap()
+    };
+    let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
+    let level = || -> String { db.query_row("SELECT level FROM members WHERE room='den' AND name='bob'", [], |r| r.get(0)).unwrap() };
+    let seat: String = db.query_row("SELECT session FROM members WHERE room='den' AND name='bob'", [], |r| r.get(0)).unwrap();
+    assert_eq!(as_bob("/api/rooms/choose", json!({ "room": "den", "session": seat, "level": "full" })), json!({}));
+    assert_eq!(level(), "chat");
+    assert!(as_bob("/api/people/remove", json!({ "name": "ann" }))["error"].is_string());
+
+    // Bob invites someone new, straight into the room. They meet only bob and the room.
+    assert!(bob.tool("invite", json!({ "name": "ann" })).1, "a taken name cannot be invited");
+    let link: Value = serde_json::from_str(&bob.must("invite", json!({ "name": "kim", "room": "den" }))).unwrap();
+    let code = link["link"].as_str().unwrap().split('#').nth(1).unwrap().to_string();
+    let lone = hub.admin(&root, &["invite", "zoe", "--url", &hub.url]);
+    let kim_home = root.join("kim-home");
+    ok(command(&kim_home).args(["join", &format!("{}/join#{code}", hub.url)]).output().unwrap());
+    let kim = |args: &[&str]| command(&kim_home).args(args).output().unwrap();
+    let who = ok(kim(&["status"]));
+    assert!(who.contains("bob") && who.contains("#den") && who.contains("ann"), "{who}");
+    ok(kim(&["room", "leave", "den"]));
+    let who = ok(kim(&["status"]));
+    assert!(who.contains("bob") && !who.contains("ann"), "only bob is a contact: {who}");
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM contacts WHERE a='kim'"), 1);
+
+    // An invite made for any name connects two people who are both here already.
+    let link = ok(command(&ann.home).args(["invite", "newbie"]).output().unwrap());
+    let code = link.trim().rsplit('#').next().unwrap();
+    let kims: Value = serde_json::from_slice(&std::fs::read(kim_home.join("config.json")).unwrap()).unwrap();
+    let accept = || {
+        let out = Command::new("curl")
+            .args(["-s", "-H", &format!("authorization: Bearer {}", kims["token"].as_str().unwrap()), "-H", "content-type: application/json"])
+            .args(["-d", &json!({ "code": code }).to_string(), &format!("{}/api/people/accept", hub.url)])
+            .output();
+        serde_json::from_str::<Value>(&ok(out.unwrap())).unwrap()
+    };
+    assert_eq!(accept()["contact"], "ann");
+    assert!(accept()["error"].is_string(), "an invite works once");
+
+    // A limit on waiting invites.
+    for n in 0..5 {
+        ok(command(&ann.home).args(["invite", &format!("guest{n}")]).output().unwrap());
+    }
+    assert!(!command(&ann.home).args(["invite", "guest5"]).output().unwrap().status.success());
+
+    // Blocking cuts both ways, inside rooms too, and a report reaches the owner.
+    ok(command(&bob.home).args(["block", "ann", "--report", "spam"]).output().unwrap());
+    let sent = ann.must("send", json!({ "to": "#den", "text": "STILL-THERE" }));
+    assert!(sent.contains("\"delivered\":[]"), "{sent}");
+    assert!(!bob.must("history", json!({})).contains("HELLO-DEN"));
+    assert_eq!(count("SELECT COUNT(*) FROM reports WHERE who='bob' AND whom='ann' AND reason='spam'"), 1);
+    ok(command(&bob.home).args(["unblock", "ann"]).output().unwrap());
+    assert!(ann.must("send", json!({ "to": "#den", "text": "BACK" })).contains("\"delivered\":[\"bob\"]"));
+
+    // Someone who joins later cannot read what was sent to everyone before.
+    let zoe_home = root.join("zoe-home");
+    ok(command(&zoe_home).args(["join", lone.trim()]).output().unwrap());
+    let zoes: Value = serde_json::from_slice(&std::fs::read(zoe_home.join("config.json")).unwrap()).unwrap();
+    let past = Command::new("curl")
+        .args(["-s", "-H", &format!("authorization: Bearer {}", zoes["token"].as_str().unwrap()), &format!("{}/api/history", hub.url)])
+        .output();
+    assert_eq!(ok(past.unwrap()).trim(), "[]");
+
+    assert!(ann.must("room", json!({ "action": "close", "room": "den" })).contains("Closed"));
+    for home in [&ann.home, &bob.home, &kim_home, &zoe_home] {
+        let _ = command(home).arg("stop").output();
+    }
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// Signs someone in directly, because Google is not reachable here. Their cookie is their name.

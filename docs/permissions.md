@@ -13,6 +13,15 @@ prompts, start that message with `crosstalk ok`, because scheduled prompts look 
 
 Files that look like secrets are never sent as files. The list is a best effort, not a guarantee.
 
+At every level below `full`, a friend's message can't make your AI create rooms, invite people or block
+anyone. Ask for those yourself.
+
+## Who can reach you
+
+You see and message only your contacts: people you invited, whoever invited you, and people who share a room
+with you. Blocking someone hides you from each other and stops messages both ways, in shared rooms too.
+Reporting them also tells the server's owner.
+
 ## What it does not protect
 
 - Messages are sent without a prompt, so a friend can ask your AI to repeat anything it can already see in the conversation.
@@ -24,4 +33,5 @@ Files that look like secrets are never sent as files. The list is a best effort,
 ## Rooms
 
 Each room also has its own level. The lower of the room's level and your computer's level applies, so
-the website can never raise what your computer allows.
+the website can never raise what your computer allows. Your AI can't change a room's level through Crosstalk:
+you set it on the website.

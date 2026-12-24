@@ -21,7 +21,7 @@ pub const SCHEMA: &str = "
 #[derive(Default)]
 pub struct Google {
     client_id: String,
-    public_url: String,
+    pub(super) public_url: String,
     keys: tokio::sync::Mutex<Option<(Instant, JwkSet)>>,
 }
 
@@ -138,7 +138,7 @@ fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Resul
 pub(super) struct Me {
     pub(super) name: String,
     email: String,
-    owner: bool,
+    pub(super) owner: bool,
 }
 
 pub(super) fn signed_in(hub: &Hub, headers: &HeaderMap) -> Result<Me, Fail> {
@@ -231,12 +231,13 @@ async fn config(State(hub): State<App>) -> Json<Value> {
 
 async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, Fail> {
     let me = signed_in(&hub, &headers)?;
-    let names = all_users(&hub)?;
-    let joined = names.contains(&me.name);
-    let (joined_rooms, used) = {
-        let db = hub.db.lock().unwrap();
-        (rooms::of(&db, &me.name)?, rooms::used(&db, &me.name)?)
-    };
+    let db = hub.db.lock().unwrap();
+    let joined: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)", [&me.name], |r| r.get(0))?;
+    let names = people::visible(&db, &me.name)?;
+    let blocked = people::blocked_by(&db, &me.name)?;
+    let (joined_rooms, used) = (rooms::of(&db, &me.name)?, rooms::used(&db, &me.name)?);
+    let oversight = me.owner.then(|| people::oversight(&db, &me.name)).transpose()?;
+    drop(db);
     let conns = hub.conns.lock().unwrap();
     let person = |name: &str| {
         let c = conns.get(name);
@@ -252,7 +253,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     }));
     computer["unread"] = json!(mine.map(|c| &c.unread));
     computer["limit"] = json!(mine.and_then(|c| c.limit));
-    let people: Vec<Value> = names.iter().filter(|n| **n != me.name).map(|n| person(n)).collect();
+    let people: Vec<Value> = names.iter().map(|n| person(n)).collect();
     let rooms: Vec<Value> = joined_rooms
         .iter()
         .map(|r| {
@@ -272,80 +273,15 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
         })
         .collect();
     Ok(Json(json!({ "name": me.name, "email": me.email, "owner": me.owner, "joined": joined,
-        "computer": computer, "people": people, "rooms": rooms })))
-}
-
-fn invite_link(hub: &Hub, name: &str) -> Result<String, Fail> {
-    if hub.google.public_url.is_empty() {
-        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "the hub does not know its public address"));
-    }
-    let code = random_hex(16);
-    let db = hub.db.lock().unwrap();
-    db.execute("DELETE FROM invites WHERE name=?1", [name])?;
-    db.execute(
-        "INSERT INTO invites(code,name,expires) VALUES(?1,?2,?3)",
-        params![sha256_hex(&code), name, now() + INVITE_TTL_SECS],
-    )?;
-    Ok(format!("{}/join#{code}", hub.google.public_url))
+        "computer": computer, "people": people, "rooms": rooms, "blocked": blocked,
+        "others": oversight.as_ref().map(|o| &o.0), "reports": oversight.as_ref().map(|o| &o.1) })))
 }
 
 /// A link to connect the signed-in person's own computer. Joining with it
 /// replaces the token of any computer connected before.
 async fn connect(State(hub): State<App>, headers: HeaderMap, Json(_): Json<Value>) -> Result<Json<Value>, Fail> {
     let me = signed_in(&hub, &headers)?;
-    Ok(Json(json!({ "link": invite_link(&hub, &me.name)? })))
-}
-
-fn owner(hub: &Hub, headers: &HeaderMap) -> Result<Me, Fail> {
-    let me = signed_in(hub, headers)?;
-    if !me.owner {
-        return Err(fail(StatusCode::FORBIDDEN, "only the owner can do that"));
-    }
-    Ok(me)
-}
-
-#[derive(Deserialize)]
-struct Person {
-    name: String,
-    #[serde(default)]
-    email: String,
-}
-
-async fn add(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
-    owner(&hub, &headers)?;
-    if !valid_name(&q.name) {
-        return Err(fail(StatusCode::BAD_REQUEST, "names are 1-24 characters of a-z, 0-9, - or _"));
-    }
-    if all_users(&hub)?.contains(&q.name) {
-        // Already here: only attach the email, never replace their computer.
-        if q.email.is_empty() {
-            return Err(fail(StatusCode::CONFLICT, "they have already joined; add their email to let them sign in"));
-        }
-    }
-    if !q.email.is_empty() {
-        let db = hub.db.lock().unwrap();
-        link(&db, &q.name, &q.email, false).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
-    if all_users(&hub)?.contains(&q.name) {
-        return Ok(Json(json!({ "link": Value::Null })));
-    }
-    Ok(Json(json!({ "link": invite_link(&hub, &q.name)? })))
-}
-
-async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
-    if owner(&hub, &headers)?.name == q.name {
-        return Err(fail(StatusCode::BAD_REQUEST, "you cannot remove yourself"));
-    }
-    {
-        let db = hub.db.lock().unwrap();
-        db.execute("DELETE FROM users WHERE name=?1", [&q.name])?;
-        db.execute("DELETE FROM invites WHERE name=?1", [&q.name])?;
-        forget(&db, &q.name)?;
-        rooms::forget(&db, &q.name)?;
-    }
-    // Dropping the sender closes their connection straight away.
-    hub.conns.lock().unwrap().remove(&q.name);
-    Ok(Json(json!({})))
+    Ok(Json(json!({ "link": people::own_link(&hub, &me.name)? })))
 }
 
 pub fn routes() -> Router<App> {
@@ -356,8 +292,6 @@ pub fn routes() -> Router<App> {
         .route("/api/auth/logout", post(sign_out))
         .route("/api/me", get(me))
         .route("/api/me/connect", post(connect))
-        .route("/api/people/add", post(add))
-        .route("/api/people/remove", post(remove))
 }
 
 #[cfg(test)]

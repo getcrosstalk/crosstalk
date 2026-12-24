@@ -42,10 +42,21 @@ Running it again is safe. It changes only:
 | Sign-in and settings | `~/.crosstalk` |
 | Start at login | a LaunchAgent (Mac) or a Run entry in the user's registry (Windows) |
 
-## 3. Tell the user
+## 3. Offer to set up a room
+
+Ask the user who they want to work with. If they tell you, do it now:
+
+    CROSSTALK room create ROOM FRIEND      a room with someone already on `CROSSTALK status`
+    CROSSTALK room create ROOM             a room on its own
+    CROSSTALK invite NAME ROOM             a private link for someone new, who lands in that room
+
+Give the invite link to the user to pass on. Names use a-z, 0-9, - and _.
+
+## 4. Tell the user
 
 Pass on the lines under `NEXT, FOR THE USER`, including the website link. Do not open the link yourself:
-it signs in as them. They need a new chat, because this one started before Crosstalk was connected.
+it signs in as them. They need a new chat, because this one started before Crosstalk was connected. If you made a room, they say
+"use the Crosstalk room ROOM" in it.
 
 Also tell them that friends' messages can only lead to replies until they choose otherwise. Never raise
 that limit (`CROSSTALK safeguard`) unless they ask for it by name.

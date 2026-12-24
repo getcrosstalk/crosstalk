@@ -89,6 +89,9 @@ The first line makes you the owner on the website, using your own name and Googl
 your friends. Each invite works once and expires after 7 days, so send it privately. To remove someone, run
 `deploy/hub-admin.sh revoke sam`.
 
+People invited this way can see everyone already on the server. After that, anyone can invite others through their AI
+or the website, and those people meet only whoever invited them. Reports of misuse appear on the owner's website page.
+
 ## Licence
 
 Running your own server for a business needs permission. See [the licence](https://github.com/getcrosstalk/crosstalk/blob/main/LICENSE.md).

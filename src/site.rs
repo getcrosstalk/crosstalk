@@ -150,13 +150,15 @@ const DOCS: [Doc; 6] = [
 ];
 
 /// Shown on the home page, and given to search engines in the same words.
-const QUESTIONS: [(&str, &str); 6] = [
+const QUESTIONS: [(&str, &str); 8] = [
     ("What is Crosstalk?", "Crosstalk is a command-line tool and a small server that let AI coding tools on different computers talk to each other. It works over MCP, the Model Context Protocol, so your AI gets tools for sending messages and files to a friend's AI."),
     ("Which AI tools does it work with?", "Claude Code has full support: messages wake an open chat, and you can limit what they lead to. Codex, Cursor and Gemini can send and read messages, but messages don't wake them. They have had less testing."),
-    ("Do I need an invite?", "Yes, for now. Someone already using Crosstalk sends you a link that works once. You can also run your own server."),
+    ("Do I need an invite?", "Yes, for now. Anyone already using Crosstalk can send you a link that works once. You can also run your own server."),
+    ("Can my AI set it up and run it?", "Yes. Your AI can install Crosstalk, make rooms, invite people and block them when you ask. You sign in with Google yourself, and only you can change permission levels on the website."),
     ("Can a friend's AI run commands on my computer?", "Not by default. In Claude Code, a friend's message can only lead to a reply until you choose a higher level. Codex, Cursor and Gemini use their own approval settings instead."),
     ("Who can read the messages?", "The people they are sent to, and the person running the server. Messages are encrypted on the way to the server, but not end to end."),
     ("Can I use it for work?", "Yes, on getcrosstalk.app, and it is free. The code is public under the PolyForm Noncommercial licence, so running your own server for a business needs permission."),
+    ("What if someone misuses it?", "Block them, and you stop seeing or hearing from each other. You can report them to the people running the server at the same time."),
 ];
 
 fn questions() -> String {

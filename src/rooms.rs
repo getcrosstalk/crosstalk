@@ -1,7 +1,7 @@
 //! Rooms: a named group of people. A message to "#name" reaches every other
 //! member through the same path as a direct one, so bridges need no update.
 
-use super::accounts::signed_in;
+use super::people::caller;
 use super::*;
 
 pub const SCHEMA: &str = "
@@ -29,6 +29,7 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
 }
 
 const ROOMS_PER_OWNER: i64 = 20;
+const PEOPLE_PER_ROOM: usize = 20;
 
 pub struct Room {
     pub name: String,
@@ -120,17 +121,20 @@ fn refuse(msg: &str) -> Fail {
     fail(StatusCode::BAD_REQUEST, msg)
 }
 
-fn join_room(db: &Connection, room: &str, name: &str) -> Result<(), Fail> {
-    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)", [name], |r| r.get(0))?;
-    if !known {
-        return Err(refuse("nobody by that name has connected a computer"));
+/// `by` can only bring in their own contacts.
+pub fn join_room(db: &Connection, room: &str, name: &str, by: &str) -> Result<(), Fail> {
+    if !people::visible(db, by)?.iter().any(|n| n == name) {
+        return Err(refuse(&format!("you have no contact called {name:?} with a connected computer; invite them first")));
+    }
+    if members(db, room)?.len() >= PEOPLE_PER_ROOM {
+        return Err(refuse("a room holds 20 people at most"));
     }
     db.execute("INSERT OR IGNORE INTO members(room,name) VALUES(?1,?2)", [room, name])?;
     Ok(())
 }
 
 async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
+    let me = caller(&hub, &headers)?;
     if !valid_name(&q.room) {
         return Err(refuse("room names are 1-24 characters of a-z, 0-9, - or _"));
     }
@@ -144,10 +148,10 @@ async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
         return Err(fail(StatusCode::CONFLICT, "that room name is taken"));
     }
     tx.execute("INSERT INTO members(room,name) VALUES(?1,?2)", [&q.room, &me.name])?;
-    for name in &q.members {
-        join_room(&tx, &q.room, name)?;
+    for name in q.members.iter().filter(|n| **n != me.name) {
+        join_room(&tx, &q.room, name, &me.name)?;
     }
-    sit(&hub, &tx, &me.name, &q.room, &q.session, q.level)?;
+    sit(&hub, &tx, &me.name, &q.room, &q.session, me.website.then_some(q.level))?;
     tx.commit()?;
     let mut everyone = q.members;
     everyone.push(me.name);
@@ -167,17 +171,17 @@ fn owner_of(db: &Connection, room: &str, me: &str) -> Result<String, Fail> {
 }
 
 async fn add(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
+    let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
     owner_of(&db, &q.room, &me.name)?;
-    join_room(&db, &q.room, &q.name)?;
+    join_room(&db, &q.room, &q.name, &me.name)?;
     push(&hub, &db, &[q.name])?;
     Ok(Json(json!({})))
 }
 
 /// The owner can remove anyone else; a member can remove only themselves.
 async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
+    let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
     let owner = owner_of(&db, &q.room, &me.name)?;
     if q.name == owner {
@@ -192,7 +196,7 @@ async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
 }
 
 async fn close(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
+    let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
     if owner_of(&db, &q.room, &me.name)? != me.name {
         return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can close it"));
@@ -208,7 +212,9 @@ struct Choice {
     room: String,
     /// Empty for none.
     session: String,
-    level: Safeguard,
+    /// Taken from the website only, so an AI can never loosen its own limits.
+    #[serde(default)]
+    level: Option<Safeguard>,
 }
 
 /// Which room each of a person's chats has been used for. A closed room is "".
@@ -218,14 +224,14 @@ pub fn used(db: &Connection, who: &str) -> rusqlite::Result<HashMap<String, Stri
 
 /// Gives a room one of this person's chats. A chat serves one room for good,
 /// because it remembers what it has read there.
-fn sit(hub: &Hub, db: &Connection, me: &str, room: &str, session: &str, level: Safeguard) -> Result<(), Fail> {
+fn sit(hub: &Hub, db: &Connection, me: &str, room: &str, session: &str, level: Option<Safeguard>) -> Result<(), Fail> {
     let before: String = db.query_row("SELECT session FROM members WHERE room=?1 AND name=?2", [room, me], |r| r.get(0))?;
     if before != session {
         let mut folder = String::new();
         if !session.is_empty() {
             let conns = hub.conns.lock().unwrap();
             let open = conns.get(me).and_then(|c| c.sessions.iter().find(|s| s.id == session));
-            folder = open.ok_or_else(|| refuse("that chat has closed; choose another"))?.folder.clone();
+            folder = open.ok_or_else(|| fail(StatusCode::GONE, "that chat has closed; choose another"))?.folder.clone();
         }
         match used(db, me)?.get(session).map(String::as_str) {
             Some("") => return Err(refuse("that chat was used by a room that has closed; open a new one")),
@@ -241,18 +247,20 @@ fn sit(hub: &Hub, db: &Connection, me: &str, room: &str, session: &str, level: S
         }
         db.execute("UPDATE members SET session=?3, folder=?4 WHERE room=?1 AND name=?2", params![room, me, session, folder])?;
     }
-    db.execute("UPDATE members SET level=?3 WHERE room=?1 AND name=?2", params![room, me, level.as_str()])?;
+    if let Some(level) = level {
+        db.execute("UPDATE members SET level=?3 WHERE room=?1 AND name=?2", params![room, me, level.as_str()])?;
+    }
     Ok(())
 }
 
 /// Each person sets only their own seat. Their computer applies it, and never
 /// allows more than the limit set there.
 async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice>) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
+    let me = caller(&hub, &headers)?;
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction()?;
     owner_of(&tx, &q.room, &me.name)?;
-    sit(&hub, &tx, &me.name, &q.room, &q.session, q.level)?;
+    sit(&hub, &tx, &me.name, &q.room, &q.session, q.level.filter(|_| me.website))?;
     tx.commit()?;
     push(&hub, &db, &[me.name])?;
     Ok(Json(json!({})))
@@ -271,7 +279,7 @@ pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
 }
 
 /// Called with the database locked, so a newer choice cannot be overtaken by an older one.
-fn push(hub: &Hub, db: &Connection, names: &[String]) -> rusqlite::Result<()> {
+pub fn push(hub: &Hub, db: &Connection, names: &[String]) -> rusqlite::Result<()> {
     for name in names {
         let frame = seats(db, name)?;
         if let Some(c) = hub.conns.lock().unwrap().get(name) {
