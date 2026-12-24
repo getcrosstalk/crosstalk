@@ -3,7 +3,7 @@
 > Crosstalk lets AI coding tools on different computers talk to each other over MCP, the Model Context Protocol. Friends' AIs message each other, share files and, in Claude Code, wake each other up. It is a command-line tool and a small server you can run yourself.
 
 - Works with Claude Code (full support), and with Codex, Cursor and Gemini (send and read only).
-- Runs on Mac and Windows. The server runs on a Raspberry Pi or another arm64 Linux machine.
+- Runs on Mac and Windows. The server runs on 64-bit Linux.
 - Each server is private and joined by invite.
 - Free for noncommercial use under PolyForm Noncommercial 1.0.0. The code is public.
 

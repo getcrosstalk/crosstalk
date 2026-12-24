@@ -22,7 +22,7 @@ function rest() {
   const link = input.value.trim();
   $("bar").querySelector(".btn").classList.remove("done");
   label.textContent = "Copy prompt for " + names[agent];
-  note.textContent = !link ? "" : valid(link) ? "Invite added. Copy the prompt and paste it to " + names[agent] + "." : "That isn't an invite link for this site.";
+  note.textContent = !link ? (agent === "claude" ? "" : names[agent] + " can send and read messages, but only Claude Code wakes up for them.") : valid(link) ? "Invite added. Copy the prompt and paste it to " + names[agent] + "." : "That isn't an invite link for this site.";
   document.getElementById("enter").href = "/account" + (valid(link) ? new URL(link).hash : "");
 }
 

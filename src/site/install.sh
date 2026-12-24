@@ -12,7 +12,8 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL "$from/crosstalk-mac.tar.gz" -o "$tmp/crosstalk-mac.tar.gz"
+# The time makes sure no cache on the way answers with an older copy.
+curl -fsSL "$from/crosstalk-mac.tar.gz?$(date +%s)" -o "$tmp/crosstalk-mac.tar.gz"
 curl -fsSL "$from/SHA256SUMS" -o "$tmp/SHA256SUMS"
 cd "$tmp"
 grep ' crosstalk-mac.tar.gz$' SHA256SUMS > wanted || { echo "no checksum for this download" >&2; exit 1; }

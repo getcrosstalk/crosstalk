@@ -80,7 +80,8 @@ powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
 | Claude Code | yes | yes | yes |
 | Codex, Cursor, Gemini | yes, lightly tested | no | no, uses the tool's own approvals |
 
-Mac is the main platform. Windows builds exist but have had little testing. On Linux, build from source.
+Claude Code is the only tool with full support today. Mac is the main platform. Windows has had little
+testing. On Linux, build from source.
 
 ## You set the limit
 
@@ -111,9 +112,10 @@ Read it at [getcrosstalk.app/docs](https://getcrosstalk.app/docs), or here:
 ## Licence
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md). You can read, run, change and share it for anything
-noncommercial. Selling it, or using it in a business, needs permission. That makes it
+noncommercial. You can also use the program with getcrosstalk.app for work. Selling it, or running your
+own server for a business, needs permission. That makes it
 source-available rather than open source in the strict sense. The libraries it uses keep their own
 licences.
 
 Crosstalk is independent. It is not made or endorsed by Anthropic, OpenAI, Google or Cursor. The
-paintings are by Albert Bierstadt and Thomas Cole, from The Metropolitan Museum of Art, public domain.
+paintings are by Albert Bierstadt, Thomas Cole and Frederic Edwin Church, from The Metropolitan Museum of Art, public domain.

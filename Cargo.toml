@@ -26,7 +26,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.27"
 
-# Mac and Windows use the system's TLS. Linux uses rustls so a Pi needs no OpenSSL headers.
+# Mac and Windows use the system's TLS. Linux uses rustls so a server needs no OpenSSL headers.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 tokio-tungstenite = { version = "0.27", features = ["native-tls"] }

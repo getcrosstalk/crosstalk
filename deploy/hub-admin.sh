@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Invite or revoke people on the Pi's hub.
+# Invite or revoke people. Run on the server.
 #   deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 #   deploy/hub-admin.sh revoke sam
 # Runs as the service's own user so the database keeps the right owner.

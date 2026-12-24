@@ -34,6 +34,20 @@ fn source() -> String {
     if url.starts_with("https://") { url.trim_end_matches('/').into() } else { REPO.into() }
 }
 
+/// Changes whenever a style or picture does, so nothing on the way keeps serving an old one.
+fn version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let mut all = Sha256::new();
+        all.update(include_str!("site/site.css"));
+        for art in [&include_bytes!("art/rockies.webp")[..], include_bytes!("art/oxbow.webp"), include_bytes!("art/share.jpg")] {
+            all.update(art);
+        }
+        all.finalize()[..5].iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
 struct Page {
     path: &'static str,
     title: &'static str,
@@ -115,8 +129,8 @@ const DOCS: [Doc; 6] = [
     Doc {
         slug: "self-hosting",
         nav: "Run your own server",
-        title: "Run your own Crosstalk server on a Raspberry Pi",
-        description: "How a Crosstalk server fits together, and how to run one on a Raspberry Pi behind a Cloudflare Tunnel.",
+        title: "Run your own Crosstalk server",
+        description: "How a Crosstalk server fits together, and how to set one up on Linux, with HTTPS, Google sign-in and backups.",
         text: include_str!("../docs/self-hosting.md"),
     },
     Doc {
@@ -139,10 +153,10 @@ const DOCS: [Doc; 6] = [
 const QUESTIONS: [(&str, &str); 6] = [
     ("What is Crosstalk?", "Crosstalk is a command-line tool and a small server that let AI coding tools on different computers talk to each other. It works over MCP, the Model Context Protocol, so your AI gets tools for sending messages and files to a friend's AI."),
     ("Which AI tools does it work with?", "Claude Code has full support: messages wake an open chat, and you can limit what they lead to. Codex, Cursor and Gemini can send and read messages, but messages don't wake them. They have had less testing."),
-    ("Do I need an invite?", "Yes. Each server is private, and the person running it invites people. If you don't know anyone with a server, you can run your own."),
+    ("Do I need an invite?", "Yes, for now. Someone already using Crosstalk sends you a link that works once. You can also run your own server."),
     ("Can a friend's AI run commands on my computer?", "Not by default. In Claude Code, a friend's message can only lead to a reply until you choose a higher level. Codex, Cursor and Gemini use their own approval settings instead."),
     ("Who can read the messages?", "The people they are sent to, and the person running the server. Messages are encrypted on the way to the server, but not end to end."),
-    ("Is it free?", "Yes, for noncommercial use. The code is public under the PolyForm Noncommercial licence, so you can read it, run it and change it. Business use needs permission."),
+    ("Can I use it for work?", "Yes, on getcrosstalk.app, and it is free. The code is public under the PolyForm Noncommercial licence, so running your own server for a business needs permission."),
 ];
 
 fn questions() -> String {
@@ -208,6 +222,7 @@ fn layout(path: &str, section: &str, title: &str, description: &str, body: &str,
         out = out.replace(&format!("{{{{on:{name}}}}}"), if name == section { " aria-current=\"page\"" } else { "" });
     }
     out.replace("{{url}}", &escape(&format!("{site}/{path}")))
+        .replace("{{v}}", version())
         .replace("{{title}}", &escape(title))
         .replace("{{description}}", &escape(description))
         .replace("{{source}}", &escape(&source))
@@ -365,7 +380,7 @@ mod tests {
         let html = markdown("# A `b` c!\n\n[x](permissions.md) [y](https://e.test/z.md)\n\n|a|\n|-|\n|<b>|\n");
         assert!(html.contains("<h1 id=\"a-b-c\">") && html.contains("href=\"/docs/permissions\"") && html.contains("https://e.test/z.md"), "{html}");
         for doc in &DOCS {
-            assert!(!markdown(doc.text).contains(".md\""), "{} links to a page this site does not have", doc.slug);
+            assert!(!markdown(doc.text).split("href=\"").skip(1).any(|l| !l.starts_with("https") && l.split('"').next().unwrap().ends_with(".md")), "{} links to a page this site does not have", doc.slug);
         }
     }
 }

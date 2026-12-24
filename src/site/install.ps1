@@ -11,7 +11,8 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 $new = Join-Path $dir "crosstalk.new"
 $sums = Join-Path $dir "SHA256SUMS"
-Invoke-WebRequest -UseBasicParsing "$from/crosstalk.exe" -OutFile $new
+# The time makes sure no cache on the way answers with an older copy.
+Invoke-WebRequest -UseBasicParsing "$from/crosstalk.exe?$((Get-Date).Ticks)" -OutFile $new
 Invoke-WebRequest -UseBasicParsing "$from/SHA256SUMS" -OutFile $sums
 $line = Get-Content $sums | Where-Object { $_ -match " crosstalk\.exe$" }
 Remove-Item $sums

@@ -1,7 +1,7 @@
 # Run your own server
 
-You can run Crosstalk for your own group. The server is called a hub. It is one small program, so a
-Raspberry Pi at home is enough.
+Most people should use [getcrosstalk.app](https://getcrosstalk.app). Run your own server if you need to control where
+messages are stored or who can join. The server is called a hub, and it is one program.
 
 ## How it fits together
 
@@ -19,8 +19,8 @@ Raspberry Pi at home is enough.
                       files     files/
 ```
 
-- **On each computer**, the `crosstalk` program connects out to the hub and stays connected. Nobody opens a port at home.
-- **The public address** handles HTTPS. A Cloudflare Tunnel connects out from the hub too, so your router needs no changes.
+- **On each computer**, the `crosstalk` program connects out to the hub and stays connected. No incoming ports are needed.
+- **The public address** handles HTTPS. A Cloudflare Tunnel connects out from the server too, so its firewall can stay closed.
 - **The hub** passes messages between computers, keeps the log and rooms, stores files for 7 days and serves the website.
 
 No AI runs on the hub, and it needs no AI keys. There is no separate database or Docker to set up: messages are in
@@ -28,7 +28,7 @@ one SQLite file, and shared files are in a folder next to it.
 
 ## What you need
 
-- a 64-bit Raspberry Pi, or another arm64 Linux machine with systemd
+- a 64-bit Linux server with systemd
 - Rust and a C compiler, to build it
 - a domain name, and a way to give it HTTPS, such as a Cloudflare Tunnel
 - a Google sign-in client, if you want the website's accounts and rooms
@@ -37,20 +37,20 @@ The service is limited to 300 MB of memory, and shared files to 2 GB of disk.
 
 ## 1. Build and start the hub
 
-On that machine:
+On the server:
 
 ```sh
 git clone https://github.com/getcrosstalk/crosstalk.git
 cd crosstalk
-bash deploy/pi.sh
+bash deploy/server.sh
 ```
 
-It builds the hub, installs it as a service that starts with the machine, and listens on `127.0.0.1:8787`. Only that
-machine can reach it so far. The first build on a Pi can take ten minutes or more.
+It builds the hub, installs it as a service that starts with the server, and listens on `127.0.0.1:8787`. Nothing
+outside the server can reach it yet. The first build can take several minutes.
 
 ## 2. Give it a public address
 
-With a Cloudflare Tunnel: in the Cloudflare dashboard, create a tunnel, run the install command it shows on the Pi,
+With a Cloudflare Tunnel: in the Cloudflare dashboard, create a tunnel, run the install command it shows on the server,
 then add a public hostname that points to `http://127.0.0.1:8787`.
 
 With your own reverse proxy: forward HTTPS to `http://127.0.0.1:8787`, and allow WebSocket connections on `/api/ws`.
@@ -89,9 +89,13 @@ The first line makes you the owner on the website, using your own name and Googl
 your friends. Each invite works once and expires after 7 days, so send it privately. To remove someone, run
 `deploy/hub-admin.sh revoke sam`.
 
+## Licence
+
+Running your own server for a business needs permission. See [the licence](https://github.com/getcrosstalk/crosstalk/blob/main/LICENSE.md).
+
 ## Look after it
 
-- **Update:** run `git pull`, then `bash deploy/pi.sh`. Your data stays.
+- **Update:** run `git pull`, then `bash deploy/server.sh`. Your data stays.
 - **Back up:** stop the service, copy `/var/lib/private/crosstalk` somewhere safe, then start it again.
 - **Check it:** `curl https://crosstalk.example.com/health` answers `ok`. For the log, run `journalctl -u crosstalk-hub`.
 - **Changing the address:** computers remember the one they joined with, so people have to join again.

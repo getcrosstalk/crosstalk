@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run ON the Raspberry Pi, from a copy of this folder. Builds the hub and runs it
-# as a systemd service on 127.0.0.1:8787. The Cloudflare Tunnel is set up separately.
+# Run on the server, from a copy of this folder. Builds the hub and runs it as a
+# systemd service on 127.0.0.1:8787. HTTPS is set up separately.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[ "$(uname -m)" = "aarch64" ] || { echo "Expected a 64-bit Pi (aarch64), got $(uname -m)"; exit 1; }
+command -v systemctl >/dev/null || { echo "This needs a Linux server with systemd"; exit 1; }
 command -v cc >/dev/null || { echo "Install a C compiler first: sudo apt install build-essential"; exit 1; }
 command -v cargo >/dev/null || { echo "Install Rust first: https://rustup.rs"; exit 1; }
 
