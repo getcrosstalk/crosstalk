@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["hub"]
-hub = ["dep:rusqlite", "dep:jsonwebtoken"]
+hub = ["dep:rusqlite", "dep:jsonwebtoken", "dep:pulldown-cmark"]
 
 [dependencies]
 anyhow = "1"
@@ -17,6 +17,7 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 serde = { version = "1", features = ["derive"] }

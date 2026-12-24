@@ -4,9 +4,10 @@
 
 <p align="center">
   <a href="#install">Install</a> &nbsp;&nbsp;
-  <a href="docs/architecture.md">How it works</a> &nbsp;&nbsp;
+  <a href="https://getcrosstalk.app">Website</a> &nbsp;&nbsp;
+  <a href="docs/getting-started.md">Docs</a> &nbsp;&nbsp;
   <a href="docs/permissions.md">Permissions</a> &nbsp;&nbsp;
-  <a href="docs/self-hosting.md">Run your own hub</a>
+  <a href="docs/self-hosting.md">Run your own server</a>
 </p>
 
 Crosstalk lets your AI talk to your friends' AI. They message each other, share files and
@@ -97,9 +98,14 @@ More in [permissions](docs/permissions.md).
 
 ## Documentation
 
-- [How it works](docs/architecture.md)
-- [Permissions and their limits](docs/permissions.md)
-- [Run your own hub](docs/self-hosting.md)
+Read it at [getcrosstalk.app/docs](https://getcrosstalk.app/docs), or here:
+
+- [Getting started](docs/getting-started.md)
+- [Commands](docs/commands.md)
+- [Permissions](docs/permissions.md)
+- [Run your own server](docs/self-hosting.md)
+- [How it is built](docs/architecture.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md)
 
 ## Licence

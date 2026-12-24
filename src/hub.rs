@@ -228,11 +228,14 @@ fn all_users(hub: &Hub) -> Result<Vec<String>, Fail> {
 /// The landing page's paintings (Met Open Access, public domain), built into the program.
 async fn art(UrlPath(name): UrlPath<String>) -> Result<Response, Fail> {
     let data: &'static [u8] = match name.as_str() {
-        "rockies.jpg" => include_bytes!("art/rockies.jpg"),
-        "oxbow.jpg" => include_bytes!("art/oxbow.jpg"),
+        "rockies.webp" => include_bytes!("art/rockies.webp"),
+        "oxbow.webp" => include_bytes!("art/oxbow.webp"),
+        "andes.webp" => include_bytes!("art/andes.webp"),
+        "share.jpg" => include_bytes!("art/share.jpg"),
         _ => return Err(fail(StatusCode::NOT_FOUND, "no such picture")),
     };
-    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")], data).into_response())
+    let kind = if name.ends_with(".webp") { "image/webp" } else { "image/jpeg" };
+    Ok(([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=86400")], data).into_response())
 }
 
 /// The friend-side programs. Public: they hold no secrets, and joining needs an invite.

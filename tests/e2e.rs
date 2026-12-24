@@ -341,9 +341,8 @@ impl Friend {
 
 /// Signs someone in directly, because Google is not reachable here. Their cookie is their name.
 fn sign_in(hub: &Hub, name: &str) {
-    let mut sum = Command::new("shasum").args(["-a", "256"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    sum.stdin.take().unwrap().write_all(name.as_bytes()).unwrap();
-    let hash = ok(sum.wait_with_output().unwrap())[..64].to_string();
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(name).iter().map(|b| format!("{b:02x}")).collect();
     let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
     db.execute("INSERT INTO accounts VALUES(?1,?1,?1,0,0)", [name]).unwrap();
     db.execute("INSERT INTO sessions VALUES(?1,?2,9999999999)", [hash.as_str(), name]).unwrap();
@@ -464,10 +463,10 @@ fn public_pages_and_install_files_are_served() {
     let root = std::env::temp_dir().join(format!("crosstalk-pages-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let hub = Hub::start(&root);
-    for path in ["", "join", "how", "security", "install", "privacy", "site.css", "install.md", "llms.txt", "install.sh", "install.ps1"] {
+    for path in ["", "join", "how", "security", "install", "privacy", "site.css", "docs", "docs/self-hosting", "docs/commands.md", "robots.txt", "sitemap.xml", "llms-full.txt", "install.md", "llms.txt", "install.sh", "install.ps1"] {
         let body = ok(Command::new("curl").args(["-fsS", &format!("{}/{path}", hub.url)]).output().unwrap());
         assert!(!body.contains("{{"), "/{path} has an unfilled blank");
-        if path.starts_with("install.") {
+        if path.starts_with("install.") || ["robots.txt", "sitemap.xml", "docs"].contains(&path) {
             assert!(body.contains("https://example.test/"), "/{path} should name this hub");
         }
     }

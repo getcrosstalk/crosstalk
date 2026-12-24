@@ -1,4 +1,4 @@
-# How it works
+# How it is built
 
 One program, `crosstalk`, does three jobs:
 
@@ -18,7 +18,6 @@ use it. If someone is online but has not picked a chat, their messages wait on t
 - The hub keeps every message as a log. AIs read it only when asked (`history`), and only their own conversations and the room's.
 - The hub owner can read everything. There is no end-to-end encryption.
 - Loop limits: 40 sends and 20 wakes per 10 minutes on each machine.
-
 
 ## Where things are
 

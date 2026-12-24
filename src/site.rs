@@ -1,10 +1,18 @@
-//! The public pages. Each is a fragment in `site/`, put into one shared layout.
+//! The public pages. Each is a fragment in `site/`, or a file in `docs/`, put into one shared layout.
 
 use super::App;
-use axum::{http::header, response::{Html, IntoResponse}, routing::get, Router};
+use axum::{
+    http::header,
+    response::{Html, IntoResponse},
+    routing::get,
+    Router,
+};
+use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser, Tag, TagEnd};
+use serde_json::{json, Value};
 
 const LAYOUT: &str = include_str!("site/layout.html");
 const PROMPT: &str = include_str!("site/prompt.js.html");
+const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_default().trim().to_string()
@@ -20,6 +28,12 @@ fn site() -> String {
     if url.is_empty() { "http://127.0.0.1:8787".into() } else { url.trim_end_matches('/').into() }
 }
 
+/// Where the code is. Someone running a changed copy can point this at theirs.
+fn source() -> String {
+    let url = var("CROSSTALK_SOURCE_URL");
+    if url.starts_with("https://") { url.trim_end_matches('/').into() } else { REPO.into() }
+}
+
 struct Page {
     path: &'static str,
     title: &'static str,
@@ -30,8 +44,8 @@ struct Page {
 
 const HOME: Page = Page {
     path: "",
-    title: "Crosstalk: your AI and your friends' AI, talking",
-    description: "Crosstalk lets friends' AIs message each other, share files and wake each other up.",
+    title: "Crosstalk: let your AI talk to your friends' AI",
+    description: "Crosstalk connects Claude Code, Codex, Cursor and Gemini on different computers over MCP, so friends' AIs can message each other and share files.",
     body: include_str!("site/home.html"),
     scripts: &[PROMPT, include_str!("site/story.js.html")],
 };
@@ -39,7 +53,7 @@ const HOME: Page = Page {
 const PAGES: [Page; 4] = [
     Page {
         path: "how",
-        title: "How Crosstalk works",
+        title: "How Crosstalk works: rooms, messages and waking",
         description: "Join with an invite, make a room, give it a chat, and ask your AI to talk to a friend's.",
         body: include_str!("site/how.html"),
         scripts: &[],
@@ -53,7 +67,7 @@ const PAGES: [Page; 4] = [
     },
     Page {
         path: "install",
-        title: "Install Crosstalk",
+        title: "Install Crosstalk on Mac or Windows",
         description: "Copy one prompt and your AI installs Crosstalk, or do it by hand on Mac and Windows.",
         body: include_str!("site/install.html"),
         scripts: &[PROMPT],
@@ -67,32 +81,239 @@ const PAGES: [Page; 4] = [
     },
 ];
 
-fn render(page: &Page) -> String {
-    let source = var("CROSSTALK_SOURCE_URL");
-    let source = if source.starts_with("https://") { format!("<a href=\"{}\">Source code</a>", escape(&source)) } else { String::new() };
-    let mut out = LAYOUT.replace("{{body}}", page.body).replace("{{extra}}", &page.scripts.concat());
-    out = out.replace("{{prompt}}", include_str!("site/prompt.html"));
-    for p in &PAGES {
-        out = out.replace(&format!("{{{{on:{}}}}}", p.path), if p.path == page.path { " aria-current=\"page\"" } else { "" });
+/// The documentation: the same files people read on GitHub.
+struct Doc {
+    slug: &'static str,
+    nav: &'static str,
+    title: &'static str,
+    description: &'static str,
+    text: &'static str,
+}
+
+const DOCS: [Doc; 6] = [
+    Doc {
+        slug: "getting-started",
+        nav: "Getting started",
+        title: "Getting started with Crosstalk",
+        description: "Install Crosstalk, make a room and send the first message from your AI to a friend's.",
+        text: include_str!("../docs/getting-started.md"),
+    },
+    Doc {
+        slug: "commands",
+        nav: "Commands",
+        title: "Crosstalk commands and MCP tools",
+        description: "Every Crosstalk command, the MCP tools your AI gets, and the limits on messages and files.",
+        text: include_str!("../docs/commands.md"),
+    },
+    Doc {
+        slug: "permissions",
+        nav: "Permissions",
+        title: "Crosstalk permission levels",
+        description: "The four levels that limit what a friend's message can lead your AI to do, and what they do not protect.",
+        text: include_str!("../docs/permissions.md"),
+    },
+    Doc {
+        slug: "self-hosting",
+        nav: "Run your own server",
+        title: "Run your own Crosstalk server on a Raspberry Pi",
+        description: "How a Crosstalk server fits together, and how to run one on a Raspberry Pi behind a Cloudflare Tunnel.",
+        text: include_str!("../docs/self-hosting.md"),
+    },
+    Doc {
+        slug: "architecture",
+        nav: "How it is built",
+        title: "How Crosstalk is built",
+        description: "The hub, the bridge and the MCP side of Crosstalk, how rooms behave, and where the code is.",
+        text: include_str!("../docs/architecture.md"),
+    },
+    Doc {
+        slug: "troubleshooting",
+        nav: "Troubleshooting",
+        title: "Crosstalk troubleshooting",
+        description: "Fixes for messages that don't arrive, tools that don't show up and errors during setup.",
+        text: include_str!("../docs/troubleshooting.md"),
+    },
+];
+
+/// Shown on the home page, and given to search engines in the same words.
+const QUESTIONS: [(&str, &str); 6] = [
+    ("What is Crosstalk?", "Crosstalk is a command-line tool and a small server that let AI coding tools on different computers talk to each other. It works over MCP, the Model Context Protocol, so your AI gets tools for sending messages and files to a friend's AI."),
+    ("Which AI tools does it work with?", "Claude Code has full support: messages wake an open chat, and you can limit what they lead to. Codex, Cursor and Gemini can send and read messages, but messages don't wake them. They have had less testing."),
+    ("Do I need an invite?", "Yes. Each server is private, and the person running it invites people. If you don't know anyone with a server, you can run your own."),
+    ("Can a friend's AI run commands on my computer?", "Not by default. In Claude Code, a friend's message can only lead to a reply until you choose a higher level. Codex, Cursor and Gemini use their own approval settings instead."),
+    ("Who can read the messages?", "The people they are sent to, and the person running the server. Messages are encrypted on the way to the server, but not end to end."),
+    ("Is it free?", "Yes, for noncommercial use. The code is public under the PolyForm Noncommercial licence, so you can read it, run it and change it. Business use needs permission."),
+];
+
+fn questions() -> String {
+    QUESTIONS.iter().map(|(q, a)| format!("<details><summary>{}</summary><p>{}</p></details>\n", escape(q), escape(a))).collect()
+}
+
+fn anchor(heading: &str) -> String {
+    let words: String = heading.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-').collect();
+    words.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// Turns a file from `docs/` into HTML, with links that work on this site.
+fn markdown(text: &str) -> String {
+    let link = |url: &str| -> String {
+        match url.strip_suffix(".md") {
+            Some(slug) if DOCS.iter().any(|d| d.slug == slug) => format!("/docs/{slug}"),
+            _ => url.into(),
+        }
+    };
+    let mut events: Vec<Event> = Parser::new_ext(text, Options::ENABLE_TABLES).collect();
+    for i in 0..events.len() {
+        if let Event::Start(Tag::Heading { .. }) = events[i] {
+            let words: String = events[i + 1..]
+                .iter()
+                .take_while(|e| !matches!(e, Event::End(TagEnd::Heading(_))))
+                .filter_map(|e| if let Event::Text(t) | Event::Code(t) = e { Some(t.as_ref()) } else { None })
+                .collect();
+            if let Event::Start(Tag::Heading { id, .. }) = &mut events[i] {
+                *id = Some(CowStr::from(anchor(&words)));
+            }
+        }
+        if let Event::Start(Tag::Link { dest_url, .. }) = &mut events[i] {
+            *dest_url = CowStr::from(link(dest_url));
+        }
     }
+    let mut out = String::new();
+    push_html(&mut out, events.into_iter());
+    // Wide tables scroll inside their own box on a phone.
+    out.replace("<table>", "<div class=\"scroll\" tabindex=\"0\"><table>").replace("</table>", "</table></div>")
+}
+
+fn doc_text(doc: &Doc) -> String {
+    doc.text.replace("https://YOUR-HUB", &site())
+}
+
+/// Structured data for search engines. `<` is escaped so text can never close the script element.
+fn data(graph: Value) -> String {
+    let json = json!({ "@context": "https://schema.org", "@graph": graph }).to_string().replace('<', "\\u003c");
+    format!("<script type=\"application/ld+json\">{json}</script>")
+}
+
+fn crumbs(names: &[(&str, String)]) -> Value {
+    let items: Vec<Value> =
+        names.iter().enumerate().map(|(i, (name, url))| json!({ "@type": "ListItem", "position": i + 1, "name": name, "item": url })).collect();
+    json!({ "@type": "BreadcrumbList", "itemListElement": items })
+}
+
+/// `path` is what the address bar shows, without the leading slash; `section` is the menu item to mark.
+fn layout(path: &str, section: &str, title: &str, description: &str, body: &str, head: &str, scripts: &str) -> String {
+    let (site, source) = (site(), source());
+    let mut out = LAYOUT.replace("{{body}}", body).replace("{{head}}", head).replace("{{extra}}", scripts);
+    for name in ["how", "docs", "security", "install"] {
+        out = out.replace(&format!("{{{{on:{name}}}}}"), if name == section { " aria-current=\"page\"" } else { "" });
+    }
+    out.replace("{{url}}", &escape(&format!("{site}/{path}")))
+        .replace("{{title}}", &escape(title))
+        .replace("{{description}}", &escape(description))
+        .replace("{{source}}", &escape(&source))
+        .replace("{{host}}", &escape(site.split("://").nth(1).unwrap_or(&site)))
+        .replace("{{site}}", &escape(&site))
+}
+
+fn render(page: &Page) -> String {
     let (operator, contact) = (var("CROSSTALK_OPERATOR"), var("CROSSTALK_CONTACT"));
-    let site = site();
-    out.replace("{{title}}", &escape(page.title))
-        .replace("{{description}}", &escape(page.description))
-        .replace("{{source}}", &source)
+    let body = page
+        .body
+        .replace("{{prompt}}", include_str!("site/prompt.html"))
+        .replace("{{questions}}", &questions())
         .replace("{{operator}}", &if operator.is_empty() { "the person who invites people to it".into() } else { escape(&operator) })
         .replace("{{contact}}", &if contact.is_empty() { "To reach them, ask whoever sent you your invite.".into() } else { format!("Contact: {}.", escape(&contact)) })
         .replace("{{keep}}", &match super::keep_days() {
             Some(days) => format!("{days} days."),
             None => "until someone asks for them to be deleted. There is no automatic limit yet.".into(),
-        })
-        .replace("{{host}}", &escape(site.split("://").nth(1).unwrap_or(&site)))
-        .replace("{{site}}", &escape(&site))
+        });
+    let (site, source) = (site(), source());
+    let graph = if page.path.is_empty() {
+        let faq: Vec<Value> = QUESTIONS
+            .iter()
+            .map(|(q, a)| json!({ "@type": "Question", "name": q, "acceptedAnswer": { "@type": "Answer", "text": a } }))
+            .collect();
+        json!([
+            { "@type": "WebSite", "@id": format!("{site}/#site"), "name": "Crosstalk", "url": format!("{site}/"), "description": page.description },
+            { "@type": "SoftwareApplication", "@id": format!("{site}/#app"), "name": "Crosstalk", "url": format!("{site}/"),
+              "description": page.description, "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS, Windows",
+              "softwareVersion": env!("CARGO_PKG_VERSION"), "image": format!("{site}/art/share.jpg"), "sameAs": [source],
+              "downloadUrl": format!("{site}/install"), "softwareHelp": format!("{site}/docs"),
+              "license": "https://polyformproject.org/licenses/noncommercial/1.0.0",
+              "offers": { "@type": "Offer", "price": "0", "priceCurrency": "GBP" } },
+            { "@type": "FAQPage", "@id": format!("{site}/#questions"), "mainEntity": faq },
+        ])
+    } else {
+        json!([crumbs(&[("Crosstalk", format!("{site}/")), (page.title, format!("{site}/{}", page.path))])])
+    };
+    layout(page.path, page.path, page.title, page.description, &body, &data(graph), &page.scripts.concat())
 }
 
-/// Plain files that AIs and shells read.
-fn text(kind: &'static str, body: &'static str) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body.replace("{{site}}", &site()))
+fn render_doc(doc: &Doc) -> String {
+    let (site, source) = (site(), source());
+    let menu: String = DOCS
+        .iter()
+        .map(|d| format!("<a href=\"/docs/{}\"{}>{}</a>", d.slug, if d.slug == doc.slug { " aria-current=\"page\"" } else { "" }, d.nav))
+        .collect();
+    let place = DOCS.iter().position(|d| d.slug == doc.slug).unwrap_or(0);
+    let next = DOCS.get(place + 1).map_or(String::new(), |d| format!("<a class=\"btn\" href=\"/docs/{}\">Next: {}</a>", d.slug, d.nav));
+    let body = format!(
+        "<section class=\"docs\"><nav class=\"side\" aria-label=\"Documentation\">{menu}</nav><article class=\"doc\">{}<p class=\"more\">{next}<a href=\"{}/blob/main/docs/{slug}.md\">Edit on GitHub</a><a href=\"/docs/{slug}.md\">Plain text</a></p></article></section>",
+        markdown(&doc_text(doc)),
+        escape(&source),
+        slug = doc.slug
+    );
+    let path = format!("docs/{}", doc.slug);
+    let url = format!("{site}/{path}");
+    let graph = json!([
+        { "@type": "TechArticle", "headline": doc.title, "description": doc.description, "url": url, "inLanguage": "en-GB",
+          "about": { "@id": format!("{site}/#app") }, "isPartOf": { "@id": format!("{site}/#site") } },
+        crumbs(&[("Crosstalk", format!("{site}/")), ("Documentation", format!("{site}/docs")), (doc.nav, url.clone())]),
+    ]);
+    let head = format!("<link rel=\"alternate\" type=\"text/markdown\" href=\"{}.md\">\n{}", escape(&url), data(graph));
+    layout(&path, "docs", doc.title, doc.description, &body, &head, "")
+}
+
+fn robots() -> String {
+    format!("User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: {}/sitemap.xml\n", site())
+}
+
+fn sitemap() -> String {
+    let site = escape(&site());
+    let pages = [&HOME].into_iter().chain(&PAGES).map(|p| p.path.to_string());
+    let urls: String =
+        pages.chain(DOCS.iter().map(|d| format!("docs/{}", d.slug))).map(|p| format!("  <url><loc>{site}/{p}</loc></url>\n")).collect();
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{urls}</urlset>\n")
+}
+
+/// A guide to the site for AIs: https://llmstxt.org
+fn llms(full: bool) -> String {
+    let site = site();
+    let mut out = include_str!("site/llms.txt").replace("{{source}}", &source());
+    let list: String = DOCS.iter().map(|d| format!("- [{}]({site}/docs/{}.md): {}\n", d.nav, d.slug, d.description)).collect();
+    out = out.replace("{{docs}}", list.trim_end()).replace("{{site}}", &site);
+    if full {
+        out += "\n## Questions\n";
+        for (q, a) in QUESTIONS {
+            out += &format!("\n### {q}\n\n{a}\n");
+        }
+        for doc in &DOCS {
+            out += &format!("\n---\n\nSource: {site}/docs/{}\n\n{}", doc.slug, doc_text(doc));
+        }
+    }
+    out
+}
+
+/// Plain files that AIs, search engines and shells read.
+fn text(kind: &'static str, body: String) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body)
+}
+
+const PLAIN: &str = "text/plain; charset=utf-8";
+const MARKDOWN: &str = "text/markdown; charset=utf-8";
+
+fn filled(body: &str) -> String {
+    body.replace("{{site}}", &site())
 }
 
 pub fn routes() -> Router<App> {
@@ -100,13 +321,23 @@ pub fn routes() -> Router<App> {
         // An invite link opens the home page, which fills the invite in.
         .route("/", get(|| async { Html(render(&HOME)) }))
         .route("/join", get(|| async { Html(render(&HOME)) }))
-        .route("/site.css", get(|| async { text("text/css; charset=utf-8", include_str!("site/site.css")) }))
-        .route("/install.md", get(|| async { text("text/markdown; charset=utf-8", include_str!("site/install.md")) }))
-        .route("/llms.txt", get(|| async { text("text/plain; charset=utf-8", include_str!("site/llms.txt")) }))
-        .route("/install.sh", get(|| async { text("text/plain; charset=utf-8", include_str!("site/install.sh")) }))
-        .route("/install.ps1", get(|| async { text("text/plain; charset=utf-8", include_str!("site/install.ps1")) }));
+        // The first doc also answers here; its canonical address is its own page.
+        .route("/docs", get(|| async { Html(render_doc(&DOCS[0])) }))
+        .route("/site.css", get(|| async { text("text/css; charset=utf-8", include_str!("site/site.css").into()) }))
+        .route("/robots.txt", get(|| async { text(PLAIN, robots()) }))
+        .route("/sitemap.xml", get(|| async { text("application/xml; charset=utf-8", sitemap()) }))
+        .route("/llms.txt", get(|| async { text(PLAIN, llms(false)) }))
+        .route("/llms-full.txt", get(|| async { text(PLAIN, llms(true)) }))
+        .route("/install.md", get(|| async { text(MARKDOWN, filled(include_str!("site/install.md"))) }))
+        .route("/install.sh", get(|| async { text(PLAIN, filled(include_str!("site/install.sh"))) }))
+        .route("/install.ps1", get(|| async { text(PLAIN, filled(include_str!("site/install.ps1"))) }));
     for page in &PAGES {
         r = r.route(&format!("/{}", page.path), get(move || async move { Html(render(page)) }));
+    }
+    for doc in &DOCS {
+        r = r
+            .route(&format!("/docs/{}", doc.slug), get(move || async move { Html(render_doc(doc)) }))
+            .route(&format!("/docs/{}.md", doc.slug), get(move || async move { text(MARKDOWN, doc_text(doc)) }));
     }
     r
 }
@@ -116,11 +347,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_blank_is_filled() {
-        for page in PAGES.iter().chain([&HOME]) {
-            let html = render(page);
-            assert!(!html.contains("{{"), "{} has an unfilled blank", page.path);
-            assert_eq!(html.matches("<h1").count(), 1, "{}", page.path);
+    fn every_page_is_complete() {
+        let pages = PAGES.iter().chain([&HOME]).map(|p| (p.path, p.title, p.description, render(p)));
+        let docs = DOCS.iter().map(|d| (d.slug, d.title, d.description, render_doc(d)));
+        for (name, title, description, html) in pages.chain(docs) {
+            assert!(!html.contains("{{"), "{name} has an unfilled blank");
+            assert_eq!(html.matches("<h1").count(), 1, "{name}");
+            assert_eq!(html.matches("rel=\"canonical\"").count(), 1, "{name}");
+            assert!(title.len() <= 60 && (60..=160).contains(&description.len()), "{name}: search results would cut this off");
+            let json = html.split("application/ld+json\">").nth(1).unwrap().split("</script>").next().unwrap();
+            serde_json::from_str::<Value>(json).unwrap();
+        }
+    }
+
+    #[test]
+    fn docs_link_to_each_other_on_the_site() {
+        let html = markdown("# A `b` c!\n\n[x](permissions.md) [y](https://e.test/z.md)\n\n|a|\n|-|\n|<b>|\n");
+        assert!(html.contains("<h1 id=\"a-b-c\">") && html.contains("href=\"/docs/permissions\"") && html.contains("https://e.test/z.md"), "{html}");
+        for doc in &DOCS {
+            assert!(!markdown(doc.text).contains(".md\""), "{} links to a page this site does not have", doc.slug);
         }
     }
 }
