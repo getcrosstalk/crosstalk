@@ -101,6 +101,11 @@ button.chat:hover{background:#eceae5}
 .friends{list-style:none;margin:0 0 80px;padding:0}
 .friends li{display:flex;align-items:center;gap:14px;min-height:60px;border-bottom:1px solid #c3c1ba}
 .friends b{font-weight:500;font-size:18px}.friends .btn{margin-left:auto}
+.share{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-bottom:12px}
+.link{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 16px;border-radius:14px;background:var(--bg)}
+.link code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:15px "DM Mono",monospace;user-select:all}
+.share .foot{margin:0;align-items:center;justify-content:space-between;min-height:44px}
+dialog .link{margin-top:16px}
 
 .sign{width:min(440px,100% - 48px);margin:clamp(20px,9vh,110px) auto}
 .sign h1{margin-bottom:24px}
@@ -139,6 +144,7 @@ dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);bord
   .wrap,.sign{width:calc(100% - 32px)}.panel{padding:20px}
   .choices{grid-template-columns:1fr}.title{flex-wrap:wrap}
   .bar .long{display:none}
+  .link{flex-wrap:wrap;padding:14px}.link code{flex-basis:100%;margin-bottom:6px}.link .btn{width:100%}
 }
 </style>
 </head>
@@ -148,15 +154,19 @@ dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);bord
   <button class="btn soft" id="account" type="button" hidden>Account</button></header>
 
 <main id="out" class="sign" hidden>
-  <h1 class="enter">Sign in or join</h1>
+  <h1 class="enter" id="hello">Sign in or join</h1>
   <div class="panel enter" style="--i:1">
-    <p id="why">Use the Google account your friend added.</p>
+    <p id="why">New here? You need a friend's invite link. Open it to join.</p>
     <div id="google"></div>
     <p id="signnote" class="error" role="status"></p>
     <div id="joining"><hr>
       <form id="join" class="stack"><label for="link"><h3>Have an invite?</h3></label>
         <input id="link" type="url" autocomplete="off" spellcheck="false" placeholder="Paste your invite link">
         <button class="btn soft">Use this invite</button></form></div>
+    <form id="naming" class="stack" hidden><label for="newname"><h3>What should friends call you?</h3></label>
+      <input id="newname" required maxlength="24" pattern="[a-z0-9_\-]{1,24}" title="Lowercase letters, numbers, - or _" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <p class="muted">Lowercase letters, numbers, - and _. You can't change it later.</p>
+      <button class="btn">Join Crosstalk</button></form>
   </div>
 </main>
 
@@ -302,7 +312,7 @@ function roomPage(r) {
     people.append(chip);
   }
   const rest = me.people.filter(p => !r.members.some(m => m.name === p.name));
-  const add = el("select", { className: "person", onchange: act(async () => { if (add.value === "*") { add.value = ""; return inviteFriend(r.name); } await api("/api/rooms/add", { room: r.name, name: add.value }); await refresh(); }) },
+  const add = el("select", { className: "person", onchange: act(async () => { if (add.value === "*") { add.value = ""; return inviteToRoom(r.name); } await api("/api/rooms/add", { room: r.name, name: add.value }); await refresh(); }) },
       el("option", { value: "", textContent: "Add a friend" }), ...rest.map(p => el("option", { value: p.name, textContent: p.name })), el("option", { value: "*", textContent: "Invite someone new…" }));
   add.setAttribute("aria-label", "Add a friend to " + r.name);
   people.append(add);
@@ -342,7 +352,7 @@ function homePage() {
   const blocked = me.blocked.map(n => el("li", {}, el("b", { textContent: n }), el("span", { className: "muted", textContent: "Blocked" }),
     button("Unblock", act(async () => { await api("/api/people/block", { name: n, undo: true }); await refresh(); }), "btn text")));
   const removal = n => sure("Remove", "Remove from the server?", async () => { await api("/api/people/remove", { name: n }); await refresh(); });
-  const everyone = me.owner ? [...me.people.map(p => p.name), ...me.others].sort() : [];
+  const everyone = me.everyone || [];
   const reports = (me.reports || []).map(r => el("li", {}, el("b", { textContent: r.about }),
     el("span", { className: "muted", textContent: `${r.by}, ${new Date(r.ts * 1000).toLocaleDateString()}: ${r.reason}` }),
     button("Dismiss", act(async () => { await api("/api/reports/settle", { id: r.id }); await refresh(); }), "btn text")));
@@ -350,12 +360,13 @@ function homePage() {
     el("div", { className: "title" }, el("h1", { textContent: "Rooms" }), me.people.length ? button("New room", () => { location.hash = "new"; }) : null),
     direct && !spare ? el("div", { className: "panel notice" }, el("p", { textContent: `${waiting(direct)} outside your rooms. Open a chat that isn't in a room to read ${direct === 1 ? "it" : "them"}.` })) : null,
     el("div", { className: "rooms" }, ...rooms,
-      rooms.length ? null : el("p", { className: "muted", textContent: me.people.length ? "No rooms yet. Make one to put your AIs in touch." : "Invite a friend first, then make a room with them." })),
-    el("div", { className: "title" }, el("h2", { textContent: "Friends" }), button("Invite a friend", () => inviteFriend(), "btn soft")),
-    el("ul", { className: "friends" }, ...friends, friends.length ? null : el("li", { className: "muted", textContent: "Nobody yet. Invite someone to get started." }), ...blocked),
+      rooms.length ? null : el("p", { className: "muted", textContent: me.people.length ? "No rooms yet. Make one to put your AIs in touch." : "Send a friend your link first, then make a room with them." })),
+    el("div", { className: "title" }, el("h2", { textContent: "Friends" })),
+    me.link ? sharePanel() : null,
+    el("ul", { className: "friends" }, ...friends, friends.length ? null : el("li", { className: "muted", textContent: "Nobody yet. Send your link to someone to get started." }), ...blocked),
     ...(reports.length ? [el("div", { className: "title" }, el("h2", { textContent: "Reports" })), el("ul", { className: "friends" }, ...reports)] : []),
     ...(everyone.length ? [el("div", { className: "title" }, el("h2", { textContent: "Everyone on this server" })),
-      el("ul", { className: "friends" }, ...everyone.map(n => el("li", {}, el("b", { textContent: n }), removal(n))))] : []),
+      el("ul", { className: "friends" }, ...everyone.map(p => el("li", {}, el("b", { textContent: p.name }), p.inviter ? el("span", { className: "muted", textContent: "Invited by " + p.inviter }) : null, removal(p.name))))] : []),
   ];
 }
 
@@ -445,7 +456,7 @@ async function refresh() { me = await api("/api/me"); draw(); }
 
 /** Someone who already uses Crosstalk opened a friend's invite. */
 async function useInvite() {
-  if (!invite || !me.joined) return;
+  if (!invite) return;
   const code = invite;
   invite = null; sessionStorage.removeItem("invite");
   try {
@@ -482,17 +493,23 @@ function blockPerson(name) {
     }) }, why, el("div", { className: "foot" }, el("button", { className: "btn", textContent: "Block" }), done())));
 }
 
-function inviteFriend(room = "") {
-  const name = el("input", { placeholder: "Their name, such as sam", required: true, pattern: "[a-z0-9_\\-]{1,24}", title: "Lowercase letters, numbers, - or _" });
-  const email = el("input", { type: "email", placeholder: "Their Google email (optional)" });
-  name.setAttribute("aria-label", "Their name"); email.setAttribute("aria-label", "Their Google email");
-  show("Invite a friend", el("form", { onsubmit: act(async () => {
-    const { link } = await api("/api/people/add", { name: name.value, email: email.value, room });
-    await refresh();
-    if (link) show("Invite for " + name.value, el("p", { textContent: "Send this link to them privately. It works once and lasts seven days." + (room ? " It also puts them in " + room + "." : "") }), el("pre", { textContent: link }),
-      el("div", { className: "foot" }, button("Copy link", () => copy(link, "Link copied")), done()));
-    else { $("dialog").close(); toast(name.value + " can now sign in with that email"); }
-  }) }, name, me.owner ? email : null, el("div", { className: "foot" }, el("button", { className: "btn", textContent: "Make invite" }), done())));
+const linkRow = (link, copied) => el("div", { className: "link" }, el("code", { textContent: link.replace("https://", ""), title: link }), button("Copy link", () => copy(link, copied)));
+
+/** This person's own link, and who has joined with it. */
+function sharePanel() {
+  const n = me.brought.length, waiting = me.brought.filter(p => !p.joined).map(p => p.name);
+  return el("section", { className: "panel share" },
+    el("div", {}, el("h3", { textContent: "Your invite link" }), el("p", { className: "muted", textContent: "Friends sign up with it and you're connected. It works for as many people as you like." })),
+    linkRow(me.link, "Link copied. Send it to a friend."),
+    el("div", { className: "foot" },
+      el("p", { textContent: !n ? "Nobody has joined through you yet." : (n === 1 ? "1 person has" : n + " people have") + " joined through you." + (waiting.length ? " Still to connect a computer: " + waiting.join(", ") + "." : "") }),
+      sure("Get a new link", "Stop the old link working?", async () => { await api("/api/people/add", { fresh: true }); await refresh(); toast("Your old link no longer works"); })));
+}
+
+async function inviteToRoom(room) {
+  const { link } = await api("/api/people/add", { room });
+  show("Invite to " + room, el("p", { textContent: "Anyone who opens this link joins this room and becomes your friend here, so send it only to people you want in it. It lasts seven days." }),
+    linkRow(link, "Link copied"), el("div", { className: "foot" }, done()));
 }
 $("account").onclick = () => show(me.name, el("p", { className: "muted", textContent: "Signed in as " + me.email }),
   el("div", { className: "foot" },
@@ -506,7 +523,7 @@ async function load() {
   // A link that was not needed, because this browser is already signed in.
   sessionStorage.removeItem("invite");
   $("out").hidden = true; $("in").hidden = false;
-  if (invite) history.replaceState(null, "", location.pathname);
+  if (invite || location.pathname !== "/account") history.replaceState(null, "", "/account" + (invite ? "" : location.hash));
   // With friends but no rooms, making one is the whole job.
   if (!me.rooms.length && me.people.length && me.computer.online && me.computer.limit && !location.hash) history.replaceState(null, "", "#new");
   draw();
@@ -519,9 +536,21 @@ async function poll() {
   setTimeout(poll, 4000);
 }
 
-function invited() {
+async function invited() {
   $("joining").hidden = !!invite;
-  if (invite) $("why").textContent = "Invite added. Choose the Google account you want to use.";
+  if (!invite) return;
+  $("why").textContent = "Invite added. Choose the Google account you want to use.";
+  // Longer codes are personal invites, which already have a name.
+  if (invite.length !== 16) return;
+  try {
+    const { from, room } = await api("/api/people/look", { code: invite });
+    $("hello").textContent = "Join " + from + " on Crosstalk";
+    $("why").textContent = room ? `You'll be connected with ${from} and added to the room ${room}.` : `Sign in with Google and you're connected with ${from}.`;
+  } catch (e) {
+    if (e.status !== 404) return;
+    invite = null; sessionStorage.removeItem("invite");
+    $("why").textContent = e.message + " If you already use Crosstalk, sign in below."; $("joining").hidden = false;
+  }
 }
 $("join").onsubmit = e => {
   e.preventDefault();
@@ -530,19 +559,39 @@ $("join").onsubmit = e => {
   invite = code; sessionStorage.setItem("invite", code); invited();
 };
 
+/** Signs in with what Google sent back. Someone new is asked what to be called first. */
+async function enter(credential, name) {
+  $("signnote").textContent = "";
+  const { choose_name } = await api("/api/auth/google", { credential, invite, name });
+  // The link is kept: someone who already had an account is connected by it once the page loads.
+  if (!choose_name) return load();
+  $("why").hidden = $("google").hidden = $("joining").hidden = true;
+  $("naming").hidden = false;
+  $("newname").value = choose_name; $("newname").select();
+  $("naming").onsubmit = async e => {
+    e.preventDefault();
+    const go = $("naming").querySelector("button");
+    go.disabled = true;
+    try { await enter(credential, $("newname").value); }
+    catch (err) { $("signnote").textContent = err.message; }
+    finally { go.disabled = false; }
+  };
+}
+
 async function signIn() {
   $("in").hidden = true; $("out").hidden = false;
   invited();
   const fail = text => { $("signnote").textContent = text; };
   const { google_client_id } = await api("/api/config");
-  if (!google_client_id) return fail("Google sign-in is not set up yet.");
+  if (!google_client_id) {
+    // A server without website accounts still takes personal invites, straight from the setup prompt.
+    if (invite?.length === 32) return location.replace("/install#" + invite);
+    return fail("Google sign-in is not set up yet.");
+  }
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
   script.onload = () => {
-    google.accounts.id.initialize({ client_id: google_client_id, callback: async ({ credential }) => {
-      try { await api("/api/auth/google", { credential, invite }); sessionStorage.removeItem("invite"); fail(""); await load(); }
-      catch (e) { fail(e.message); }
-    } });
+    google.accounts.id.initialize({ client_id: google_client_id, callback: ({ credential }) => enter(credential).catch(e => fail(e.message)) });
     google.accounts.id.renderButton($("google"), { theme: "outline", size: "large", shape: "rectangular", width: 320 });
   };
   script.onerror = () => fail("Could not load Google sign-in. Check your connection and reload.");

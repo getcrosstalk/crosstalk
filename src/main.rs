@@ -29,7 +29,7 @@ Start here, in a project folder:
 
 Everyday:
   crosstalk status [--json]         is it connected, and who is around
-  crosstalk invite <name> [room]    make a link for a friend, and put them in a room
+  crosstalk invite [room] [--new]   your invite link, or one that leads to a room; --new replaces it
   crosstalk room create <room> [name …]    also: add, remove, leave, close
   crosstalk block <name> [--report <why>]    stop all contact with someone; undo with unblock
   crosstalk safeguard [level]       show or set what friends' messages may lead to: chat, read, edit, full
@@ -162,7 +162,7 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         // Everything else worked, and a hub may run without website accounts.
         Err(e) => println!("2. Get a website link later with `crosstalk account` ({e:#})."),
     }
-    println!("\nYOU CAN DO THIS NOW, IF THE USER WANTS:\n- crosstalk room create <room> [friend …]\n- crosstalk invite <friend> [room]\nThen they say \"use the Crosstalk room <room>\" in the new chat.");
+    println!("\nYOU CAN DO THIS NOW, IF THE USER WANTS:\n- crosstalk room create <room> [friend …]\n- crosstalk invite [room]\nThen they say \"use the Crosstalk room <room>\" in the new chat.");
     Ok(())
 }
 
@@ -304,10 +304,11 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             println!("{}", mcp::manage(&local, action, room.trim_start_matches('#'), people, None).await?);
         }
         "invite" => {
-            let name = args.first().context("say who it is for: crosstalk invite <name> [room]")?;
-            let room = args.get(1).map(|r| r.trim_start_matches('#')).unwrap_or("");
-            let done = ask_hub(&Config::load()?, "people/add", json!({ "name": name, "room": room })).await?;
-            println!("Send this to {name} privately. It works once, for 7 days:\n{}", done["link"].as_str().context("no link from hub")?);
+            let fresh = args.iter().position(|a| a == "--new").map(|i| args.remove(i)).is_some();
+            let room = args.first().map(|r| r.trim_start_matches('#')).unwrap_or("");
+            let done = ask_hub(&Config::load()?, "people/add", json!({ "room": room, "fresh": fresh })).await?;
+            let what = if room.is_empty() { "Friends sign up with this link and are connected to you".into() } else { format!("Whoever opens this link joins {room}. It lasts 7 days") };
+            println!("{what}:\n{}\nJoined through you so far: {}.", done["link"].as_str().context("no link from hub")?, done["joined_through_you"]);
         }
         "block" | "unblock" => {
             let report = option(&mut args, "--report")?;

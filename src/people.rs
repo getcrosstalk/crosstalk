@@ -6,9 +6,8 @@ use super::accounts::{self, signed_in};
 use super::*;
 use std::collections::HashSet;
 
-/// Invites a person can have waiting, and make in a week. The owner has no limit.
-const LIVE_INVITES: i64 = 5;
-const WEEKLY_INVITES: i64 = 15;
+/// New people one person's links can bring in each week. The owner has no limit.
+const WEEKLY_SIGN_UPS: i64 = 25;
 const WEEKLY_REPORTS: i64 = 20;
 const WEEK: u64 = 7 * 86_400;
 
@@ -32,7 +31,11 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS blocks(who TEXT NOT NULL, whom TEXT NOT NULL, PRIMARY KEY(who,whom));
-         CREATE TABLE IF NOT EXISTS invite_log(who TEXT NOT NULL, ts INTEGER NOT NULL);
+         DROP TABLE IF EXISTS invite_log;
+         CREATE TABLE IF NOT EXISTS referrals(code TEXT PRIMARY KEY, who TEXT NOT NULL, room TEXT NOT NULL,
+             made INTEGER NOT NULL, UNIQUE(who,room));
+         CREATE TABLE IF NOT EXISTS referred(name TEXT PRIMARY KEY, inviter TEXT NOT NULL, ts INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS barred(sub TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, who TEXT NOT NULL,
              whom TEXT NOT NULL, reason TEXT NOT NULL);",
     )
@@ -73,11 +76,15 @@ pub fn blocked_by(db: &Connection, me: &str) -> rusqlite::Result<Vec<String>> {
     names(db, "SELECT whom FROM blocks WHERE who=?1 ORDER BY whom", me)
 }
 
-/// For the owner: people outside their contacts, and what has been reported.
-pub fn oversight(db: &Connection, me: &str) -> rusqlite::Result<(Vec<String>, Vec<Value>)> {
-    let known = visible(db, me)?;
-    let mut others = names(db, "SELECT name FROM users WHERE name<>?1 ORDER BY name", me)?;
-    others.retain(|n| !known.contains(n));
+/// For the owner: everyone here and who brought them, and what has been reported.
+pub fn oversight(db: &Connection, me: &str) -> rusqlite::Result<(Vec<Value>, Vec<Value>)> {
+    let everyone = db
+        .prepare(
+            "SELECT p.name,r.inviter FROM (SELECT name FROM users UNION SELECT name FROM accounts) p
+                 LEFT JOIN referred r ON r.name=p.name WHERE p.name<>?1 ORDER BY p.name",
+        )?
+        .query_map([me], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "inviter": r.get::<_, Option<String>>(1)? })))?
+        .collect::<rusqlite::Result<_>>()?;
     let reports = db
         .prepare("SELECT id,ts,who,whom,reason FROM reports ORDER BY id DESC LIMIT 100")?
         .query_map([], |r| {
@@ -85,7 +92,7 @@ pub fn oversight(db: &Connection, me: &str) -> rusqlite::Result<(Vec<String>, Ve
                 "about": r.get::<_, String>(3)?, "reason": r.get::<_, String>(4)? }))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok((others, reports))
+    Ok((everyone, reports))
 }
 
 /// Reports are kept, because they are about conduct and the owner acts on them.
@@ -93,7 +100,8 @@ pub fn forget(db: &Connection, name: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM contacts WHERE a=?1 OR b=?1", [name])?;
     db.execute("DELETE FROM blocks WHERE who=?1 OR whom=?1", [name])?;
     db.execute("DELETE FROM invites WHERE inviter=?1", [name])?;
-    db.execute("DELETE FROM invite_log WHERE who=?1", [name])?;
+    db.execute("DELETE FROM referrals WHERE who=?1", [name])?;
+    db.execute("DELETE FROM referred WHERE name=?1 OR inviter=?1", [name])?;
     Ok(())
 }
 
@@ -119,15 +127,14 @@ pub struct Caller {
     pub name: String,
     /// Their own hands, not their AI. Only the website can raise a permission level.
     pub website: bool,
-    owner: bool,
 }
 
 pub fn caller(hub: &Hub, headers: &HeaderMap) -> Result<Caller, Fail> {
     let caller = if headers.contains_key(header::AUTHORIZATION) {
-        Caller { name: user_for(hub, headers)?, website: false, owner: false }
+        Caller { name: user_for(hub, headers)?, website: false }
     } else {
         let me = signed_in(hub, headers)?;
-        Caller { name: me.name, website: true, owner: me.owner }
+        Caller { name: me.name, website: true }
     };
     check_rate(hub, &format!("{} changes", caller.name))?;
     Ok(caller)
@@ -161,66 +168,146 @@ pub fn own_link(hub: &Hub, name: &str) -> Result<String, Fail> {
     Ok(insert_invite(&db, url, name, &inviter, &room)?)
 }
 
-#[derive(Deserialize)]
-struct Person {
-    name: String,
-    #[serde(default)]
-    email: String,
-    /// Puts the new person straight into a room.
-    #[serde(default)]
-    room: String,
+/// A person's reusable sign-up link. One for a room also puts people in it, and lasts a week.
+pub fn referral_link(hub: &Hub, db: &Connection, who: &str, room: &str, fresh: bool) -> Result<String, Fail> {
+    let url = public_url(hub)?;
+    if fresh || !room.is_empty() {
+        // An expired room link must not come back to life because someone asked for a new one.
+        db.execute(
+            "DELETE FROM referrals WHERE who=?1 AND room=?2 AND (?3 OR made<?4)",
+            params![who, room, fresh, now() - INVITE_TTL_SECS],
+        )?;
+    }
+    db.execute("INSERT OR IGNORE INTO referrals(code,who,room,made) VALUES(?1,?2,?3,?4)", params![random_hex(8), who, room, now()])?;
+    let code: String = db.query_row("SELECT code FROM referrals WHERE who=?1 AND room=?2", [who, room], |r| r.get(0))?;
+    Ok(format!("{url}/join#{code}"))
 }
 
-async fn invite(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
-    let me = caller(&hub, &headers)?;
-    if !valid_name(&q.name) {
+/// Whose link this is, and the room it leads to.
+pub fn referral(db: &Connection, code: &str) -> rusqlite::Result<Option<(String, String)>> {
+    db.query_row(
+        "SELECT who,room FROM referrals WHERE code=?1 AND (room='' OR made>=?2)",
+        params![code, now() - INVITE_TTL_SECS],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// Who joined through this person's links, and whether they have connected a computer.
+pub fn brought(db: &Connection, who: &str) -> rusqlite::Result<Vec<Value>> {
+    db.prepare("SELECT name,EXISTS(SELECT 1 FROM users u WHERE u.name=r.name) FROM referred r WHERE inviter=?1 ORDER BY ts,name")?
+        .query_map([who], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "joined": r.get::<_, bool>(1)? })))?
+        .collect()
+}
+
+pub fn credit(db: &Connection, name: &str, inviter: &str) -> rusqlite::Result<()> {
+    if !inviter.is_empty() && inviter != name {
+        db.execute("INSERT OR IGNORE INTO referred VALUES(?1,?2,?3)", params![name, inviter, now()])?;
+    }
+    Ok(())
+}
+
+/// A name someone has used stays theirs, so a stranger cannot take it over and read their messages.
+fn taken(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE name=?1) OR EXISTS(SELECT 1 FROM accounts WHERE name=?1)
+             OR EXISTS(SELECT 1 FROM links WHERE name=?1) OR EXISTS(SELECT 1 FROM invites WHERE name=?1 AND expires>=?2)
+             OR EXISTS(SELECT 1 FROM messages WHERE sender=?1 OR recipient=?1)",
+        params![name, now()],
+        |r| r.get(0),
+    )
+}
+
+/// A free name to start from. The person can type another before joining.
+fn suggest(db: &Connection, first_name: &str) -> rusqlite::Result<String> {
+    let mut base: String = first_name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).take(18).collect();
+    if base.is_empty() {
+        base = "friend".into();
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while !valid_name(&name) || taken(db, &name)? {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    Ok(name)
+}
+
+/// Someone new, as Google describes them.
+pub struct Newcomer<'a> {
+    pub sub: &'a str,
+    pub email: &'a str,
+    pub first_name: &'a str,
+}
+
+pub enum SignUp {
+    /// Not one of these links.
+    NoLink,
+    /// They still have to say what to be called. This name is free.
+    NeedsName(String),
+    Done,
+}
+
+/// Makes an account for someone who opened a friend's link.
+pub fn sign_up(db: &Connection, who: &Newcomer, code: &str, name: Option<&str>) -> Result<SignUp, Fail> {
+    let Some((inviter, room)) = referral(db, code)? else { return Ok(SignUp::NoLink) };
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM barred WHERE sub=?1)", [who.sub], |r| r.get(0))? {
+        return Err(fail(StatusCode::FORBIDDEN, "this Google account was removed from this server"));
+    }
+    let owner: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE name=?1 AND owner)", [&inviter], |r| r.get(0))?;
+    let week: i64 =
+        db.query_row("SELECT COUNT(*) FROM referred WHERE inviter=?1 AND ts>=?2", params![inviter, now() - WEEK], |r| r.get(0))?;
+    if !owner && week >= WEEKLY_SIGN_UPS {
+        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "this link has reached its limit for the week; try again in a few days"));
+    }
+    let Some(name) = name else { return Ok(SignUp::NeedsName(suggest(db, who.first_name)?)) };
+    if !valid_name(name) {
         return Err(fail(StatusCode::BAD_REQUEST, "names are 1-24 characters of a-z, 0-9, - or _"));
     }
-    if !q.email.is_empty() && !me.owner {
-        return Err(fail(StatusCode::FORBIDDEN, "only the owner can add someone by email"));
+    if taken(db, name)? {
+        return Err(fail(StatusCode::CONFLICT, "that name is taken; choose another"));
     }
-    let url = public_url(&hub)?;
+    accounts::create(db, who.sub, who.email, name)?;
+    credit(db, name, &inviter)?;
+    arrive(db, name, &inviter, &room)?;
+    Ok(SignUp::Done)
+}
+
+/// Connects someone to the person whose link they opened.
+fn arrive(db: &Connection, name: &str, inviter: &str, room: &str) -> Result<(), Fail> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)", [name], |r| r.get(0))? {
+        return welcome(db, name, inviter, room);
+    }
+    befriend(db, name, inviter)?;
+    // Rooms need a computer, so the room waits on the invite that will connect theirs.
+    insert_invite(db, "", name, inviter, room)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Invite {
+    #[serde(default)]
+    room: String,
+    /// Replaces the link, so the old one stops working.
+    #[serde(default)]
+    fresh: bool,
+}
+
+async fn invite(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Invite>) -> Result<Json<Value>, Fail> {
+    let me = caller(&hub, &headers)?.name;
     let db = hub.db.lock().unwrap();
-    let joined: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)", [&q.name], |r| r.get(0))?;
-    if !q.email.is_empty() {
-        accounts::link(&db, &q.name, &q.email, false).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
-        befriend(&db, &me.name, &q.name)?;
-        if joined {
-            return Ok(Json(json!({ "link": Value::Null })));
-        }
-    }
-    // A name someone has used stays theirs, so a stranger cannot take it over and read their messages.
-    let taken: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)
-             OR EXISTS(SELECT 1 FROM invites WHERE name=?1 AND expires>=?2 AND inviter<>?3)
-             OR (NOT ?4 AND (EXISTS(SELECT 1 FROM accounts WHERE name=?1) OR EXISTS(SELECT 1 FROM links WHERE name=?1)
-                 OR EXISTS(SELECT 1 FROM messages WHERE sender=?1 OR recipient=?1)))",
-        params![q.name, now(), me.name, me.owner],
-        |r| r.get(0),
-    )?;
-    if taken {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "that name is taken; choose another. Someone who already uses Crosstalk can open a link made for any name, and keeps their own",
-        ));
-    }
-    if !q.room.is_empty() && rooms::others(&db, &q.room, &me.name)?.is_none() {
+    if !q.room.is_empty() && rooms::others(&db, &q.room, &me)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, "you are not in that room"));
     }
-    if !me.owner {
-        let live: i64 = db.query_row(
-            "SELECT COUNT(*) FROM invites WHERE inviter=?1 AND name<>?1 AND name<>?2 AND expires>=?3",
-            params![me.name, q.name, now()],
-            |r| r.get(0),
-        )?;
-        let week: i64 =
-            db.query_row("SELECT COUNT(*) FROM invite_log WHERE who=?1 AND ts>=?2", params![me.name, now() - WEEK], |r| r.get(0))?;
-        if live >= LIVE_INVITES || week >= WEEKLY_INVITES {
-            return Err(fail(StatusCode::TOO_MANY_REQUESTS, "invite limit reached: 5 waiting at once, and 15 a week"));
-        }
-        db.execute("INSERT INTO invite_log VALUES(?1,?2)", params![me.name, now()])?;
-    }
-    Ok(Json(json!({ "link": insert_invite(&db, url, &q.name, &me.name, &q.room)?, "expires_in_days": 7 })))
+    let link = referral_link(&hub, &db, &me, &q.room, q.fresh)?;
+    Ok(Json(json!({ "link": link, "joined_through_you": brought(&db, &me)?.len() })))
+}
+
+/// What a link leads to, for the sign-up page.
+async fn look(State(hub): State<App>, Json(q): Json<Accept>) -> Result<Json<Value>, Fail> {
+    let (from, room) = referral(&hub.db.lock().unwrap(), &q.code)?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "This link no longer works. Ask your friend for a new one."))?;
+    Ok(Json(json!({ "from": from, "room": room })))
 }
 
 #[derive(Deserialize)]
@@ -232,6 +319,14 @@ struct Accept {
 async fn accept(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Accept>) -> Result<Json<Value>, Fail> {
     let me = caller(&hub, &headers)?.name;
     let db = hub.db.lock().unwrap();
+    if let Some((inviter, room)) = referral(&db, &q.code)? {
+        if inviter == me || hidden(&db, &me)?.contains(&inviter) {
+            return Err(fail(StatusCode::FORBIDDEN, "this invite is your own, or no longer works"));
+        }
+        arrive(&db, &me, &inviter, &room)?;
+        rooms::push(&hub, &db, &[me])?;
+        return Ok(Json(json!({ "contact": inviter, "room": room })));
+    }
     let (inviter, room): (String, String) = db
         .query_row(
             "DELETE FROM invites WHERE code=?1 AND expires>=?2 AND inviter NOT IN ('',?3) AND name<>?3
@@ -288,12 +383,19 @@ fn owner(hub: &Hub, headers: &HeaderMap) -> Result<String, Fail> {
     Ok(me.name)
 }
 
+#[derive(Deserialize)]
+struct Person {
+    name: String,
+}
+
 async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
     if owner(&hub, &headers)? == q.name {
         return Err(fail(StatusCode::BAD_REQUEST, "you cannot remove yourself"));
     }
     {
         let db = hub.db.lock().unwrap();
+        // Links work more than once, so without this they could walk straight back in.
+        db.execute("INSERT OR IGNORE INTO barred SELECT sub FROM accounts WHERE name=?1", [&q.name])?;
         db.execute("DELETE FROM users WHERE name=?1", [&q.name])?;
         db.execute("DELETE FROM invites WHERE name=?1", [&q.name])?;
         accounts::forget(&db, &q.name)?;
@@ -319,8 +421,57 @@ async fn settle(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Settle
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/people/add", post(invite))
+        .route("/api/people/look", post(look))
         .route("/api/people/accept", post(accept))
         .route("/api/people/block", post(block))
         .route("/api/people/remove", post(remove))
         .route("/api/reports/settle", post(settle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friends_sign_up_with_a_link_and_choose_a_name() {
+        let dir = std::env::temp_dir().join(format!("crosstalk-people-{}", random_hex(4)));
+        let db = open_db(&dir).unwrap();
+        accounts::create(&db, "0", "ann@x.com", "ann").unwrap();
+        let link = |code: &str, room: &str, made: u64| {
+            db.execute("INSERT INTO referrals VALUES(?1,'ann',?2,?3)", params![code, room, made]).unwrap();
+        };
+        link("aa", "", 0);
+        link("bb", "den", now());
+        link("cc", "old", now() - INVITE_TTL_SECS - 1);
+        let go = |sub: &str, first_name: &str, code: &str, name: Option<&str>| {
+            match sign_up(&db, &Newcomer { sub, email: "a@x.com", first_name }, code, name) {
+                Ok(SignUp::Done) => "done".to_string(),
+                Ok(SignUp::NoLink) => "no link".into(),
+                Ok(SignUp::NeedsName(n)) => n,
+                Err(e) => e.0.as_u16().to_string(),
+            }
+        };
+        assert_eq!(go("1", "Sam", "zz", None), "no link");
+        assert_eq!(go("1", "Sam", "cc", None), "no link", "a room link runs out");
+        assert_eq!(go("1", "Ann", "aa", None), "ann-2");
+        assert_eq!(go("1", "\u{674e}", "aa", None), "friend");
+        assert_eq!(go("1", "All", "aa", None), "all-2");
+        assert_eq!(go("1", "Sam", "aa", Some("ann")), "409");
+        assert_eq!(go("1", "Sam", "aa", Some("No Spaces")), "400");
+        assert_eq!(go("1", "Sam", "bb", Some("sam")), "done");
+        let waiting: String = db.query_row("SELECT room FROM invites WHERE name='sam' AND inviter='ann'", [], |r| r.get(0)).unwrap();
+        assert_eq!(waiting, "den");
+        assert_eq!(brought(&db, "ann").unwrap(), [json!({ "name": "sam", "joined": false })]);
+
+        db.execute("INSERT INTO barred VALUES('9')", []).unwrap();
+        assert_eq!(go("9", "Eve", "aa", Some("eve")), "403");
+        for n in 1..WEEKLY_SIGN_UPS {
+            assert_eq!(go(&format!("s{n}"), "", "aa", Some(&format!("p{n}"))), "done");
+        }
+        assert_eq!(go("last", "", "aa", None), "429");
+        db.execute("UPDATE accounts SET owner=1 WHERE name='ann'", []).unwrap();
+        assert_eq!(go("last", "", "aa", None), "friend", "the owner has no limit");
+        drop(db);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

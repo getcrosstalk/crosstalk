@@ -1,9 +1,9 @@
 //! Web accounts: "Sign in with Google" tied to a hub name.
 //!
 //! The browser gets an ID token from Google and posts it here, so only the
-//! public client ID is needed; there is no client secret to keep. A Google
-//! account gets a name in one of two ways: the owner links its email to the
-//! name, or it presents a live invite.
+//! public client ID is needed; there is no client secret to keep. Someone new
+//! opens a friend's link and chooses a name. The person running the server can
+//! also give a name to an email or a single-use invite.
 
 use super::*;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
@@ -41,6 +41,9 @@ struct Claims {
     sub: String,
     email: String,
     email_verified: bool,
+    /// Only used to suggest a name. It isn't stored.
+    #[serde(default)]
+    given_name: String,
 }
 
 fn verify(token: &str, client_id: &str, keys: &JwkSet) -> Option<Claims> {
@@ -127,12 +130,23 @@ fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Resul
         }
     }
     let Some((name, owner)) = found else { return Ok(None) };
+    // The owner has asked them back.
+    db.execute("DELETE FROM barred WHERE sub=?1", [sub])?;
     // A name has one Google account. Someone else holding it blocks this one.
     let added = db.execute(
         "INSERT OR IGNORE INTO accounts(sub,email,name,owner,created) VALUES(?1,?2,?3,?4,?5)",
         params![sub, email, name, owner, now()],
     )?;
     Ok((added == 1).then_some(name))
+}
+
+/// An account for someone new. The caller has checked that the name is free.
+pub fn create(db: &Connection, sub: &str, email: &str, name: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO accounts(sub,email,name,owner,created) VALUES(?1,?2,?3,0,?4)",
+        params![sub, email.to_ascii_lowercase(), name, now()],
+    )?;
+    Ok(())
 }
 
 pub(super) struct Me {
@@ -195,6 +209,8 @@ pub(super) async fn claim_link(State(hub): State<App>, headers: HeaderMap) -> Re
 struct SignIn {
     credential: String,
     invite: Option<String>,
+    /// What someone new wants to be called.
+    name: Option<String>,
 }
 
 async fn sign_in(State(hub): State<App>, Json(q): Json<SignIn>) -> Result<Response, Fail> {
@@ -205,15 +221,24 @@ async fn sign_in(State(hub): State<App>, Json(q): Json<SignIn>) -> Result<Respon
     let claims = verify(&q.credential, &hub.google.client_id, &keys).ok_or_else(refused)?;
     let token = random_hex(32);
     {
-        let db = hub.db.lock().unwrap();
-        admit(&db, &claims.sub, &claims.email, q.invite.as_deref())?.ok_or_else(|| {
-            fail(StatusCode::FORBIDDEN, "this Google account has no place here yet; open your invite link, or ask the owner to add your email")
-        })?;
+        let mut db = hub.db.lock().unwrap();
+        let db = db.transaction()?;
+        if admit(&db, &claims.sub, &claims.email, q.invite.as_deref())?.is_none() {
+            let who = people::Newcomer { sub: &claims.sub, email: &claims.email, first_name: &claims.given_name };
+            match people::sign_up(&db, &who, q.invite.as_deref().unwrap_or(""), q.name.as_deref())? {
+                people::SignUp::Done => {}
+                people::SignUp::NeedsName(name) => return Ok(Json(json!({ "choose_name": name })).into_response()),
+                people::SignUp::NoLink => {
+                    return Err(fail(StatusCode::FORBIDDEN, "This Google account isn't on Crosstalk yet. Open a friend's invite link to join."))
+                }
+            }
+        }
         db.execute("DELETE FROM sessions WHERE expires < ?1", [now()])?;
         db.execute(
             "INSERT INTO sessions(hash,sub,expires) VALUES(?1,?2,?3)",
             params![sha256_hex(&token), claims.sub, now() + SESSION_SECONDS],
         )?;
+        db.commit()?;
     }
     Ok(([cookie(&token, SESSION_SECONDS)], Json(json!({}))).into_response())
 }
@@ -223,6 +248,10 @@ async fn sign_out(State(hub): State<App>, headers: HeaderMap, Json(_): Json<Valu
         hub.db.lock().unwrap().execute("DELETE FROM sessions WHERE hash=?1", [sha256_hex(token)])?;
     }
     Ok(([cookie("", 0)], Json(json!({}))).into_response())
+}
+
+async fn page() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("account.html"))
 }
 
 async fn config(State(hub): State<App>) -> Json<Value> {
@@ -237,6 +266,9 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     let blocked = people::blocked_by(&db, &me.name)?;
     let (joined_rooms, used) = (rooms::of(&db, &me.name)?, rooms::used(&db, &me.name)?);
     let oversight = me.owner.then(|| people::oversight(&db, &me.name)).transpose()?;
+    // A server that doesn't know its own address can't make links, and works without them.
+    let link = people::referral_link(&hub, &db, &me.name, "", false).ok();
+    let brought = people::brought(&db, &me.name)?;
     drop(db);
     let conns = hub.conns.lock().unwrap();
     let person = |name: &str| {
@@ -273,8 +305,8 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
         })
         .collect();
     Ok(Json(json!({ "name": me.name, "email": me.email, "owner": me.owner, "joined": joined,
-        "computer": computer, "people": people, "rooms": rooms, "blocked": blocked,
-        "others": oversight.as_ref().map(|o| &o.0), "reports": oversight.as_ref().map(|o| &o.1) })))
+        "computer": computer, "people": people, "rooms": rooms, "blocked": blocked, "link": link, "brought": brought,
+        "everyone": oversight.as_ref().map(|o| &o.0), "reports": oversight.as_ref().map(|o| &o.1) })))
 }
 
 /// A link to connect the signed-in person's own computer. Joining with it
@@ -286,7 +318,9 @@ async fn connect(State(hub): State<App>, headers: HeaderMap, Json(_): Json<Value
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/account", get(|| async { axum::response::Html(include_str!("account.html")) }))
+        .route("/account", get(page))
+        // A friend's link opens the same page, ready to sign up.
+        .route("/join", get(page))
         .route("/api/config", get(config))
         .route("/api/auth/google", post(sign_in))
         .route("/api/auth/logout", post(sign_out))
@@ -302,7 +336,8 @@ mod tests {
     fn who_gets_in() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        db.execute_batch("CREATE TABLE invites(code TEXT PRIMARY KEY, name TEXT NOT NULL, expires INTEGER NOT NULL)").unwrap();
+        db.execute_batch("CREATE TABLE invites(code TEXT PRIMARY KEY, name TEXT NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE barred(sub TEXT PRIMARY KEY)").unwrap();
         let go = |sub: &str, email: &str, code: Option<&str>| admit(&db, sub, email, code).unwrap();
         assert_eq!(go("1", "a@x.com", None), None);
         assert_eq!(go("1", "a@x.com", Some("wrong")), None);

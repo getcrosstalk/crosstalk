@@ -86,6 +86,7 @@ fn delete(db: &Connection, room: &str) -> rusqlite::Result<()> {
     }
     db.execute("DELETE FROM rooms WHERE name=?1", [room])?;
     db.execute("DELETE FROM members WHERE room=?1", [room])?;
+    db.execute("DELETE FROM referrals WHERE room=?1", [room])?;
     // Otherwise a later room with the same name would show these to its members.
     db.execute("DELETE FROM messages WHERE recipient=?1", [format!("#{room}")])?;
     Ok(())
@@ -191,6 +192,8 @@ async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
         return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can remove others"));
     }
     db.execute("DELETE FROM members WHERE room=?1 AND name=?2", [&q.room, &q.name])?;
+    // Someone put out of a room must not come back with a link they saw while in it.
+    db.execute("DELETE FROM referrals WHERE room=?1 AND (who=?2 OR ?3)", params![q.room, q.name, q.name != me.name])?;
     push(&hub, &db, &[q.name])?;
     Ok(Json(json!({})))
 }

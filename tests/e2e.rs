@@ -381,13 +381,22 @@ fn an_ai_runs_rooms_invites_and_blocks() {
     assert_eq!(level(), "chat");
     assert!(as_bob("/api/people/remove", json!({ "name": "ann" }))["error"].is_string());
 
-    // Bob invites someone new, straight into the room. They meet only bob and the room.
-    assert!(bob.tool("invite", json!({ "name": "ann" })).1, "a taken name cannot be invited");
-    let link: Value = serde_json::from_str(&bob.must("invite", json!({ "name": "kim", "room": "den" }))).unwrap();
-    let code = link["link"].as_str().unwrap().split('#').nth(1).unwrap().to_string();
-    let lone = hub.admin(&root, &["invite", "zoe", "--url", &hub.url]);
+    // Bob's AI gets a link to the room. It is for signing up, so a computer can't join with it.
+    let code = |link: &str| link.trim().rsplit('#').next().unwrap().to_string();
+    let link: Value = serde_json::from_str(&bob.must("invite", json!({ "room": "den" }))).unwrap();
+    let den = code(link["link"].as_str().unwrap());
+    assert!(bob.tool("invite", json!({ "room": "attic" })).1, "only for a room you are in");
     let kim_home = root.join("kim-home");
-    ok(command(&kim_home).args(["join", &format!("{}/join#{code}", hub.url)]).output().unwrap());
+    let refused = command(&kim_home).args(["join", &format!("{}/join#{den}", hub.url)]).output().unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("for signing up"));
+    let lone = hub.admin(&root, &["invite", "zoe", "--url", &hub.url]);
+
+    // Kim has an account and no computer yet, so the room waits for it. They meet only bob and the room.
+    sign_in(&hub, "kim");
+    assert_eq!(site(&hub, "kim", "/api/people/look", Some(json!({ "code": den })))["from"], "bob");
+    assert_eq!(site(&hub, "kim", "/api/people/accept", Some(json!({ "code": den })))["room"], "den");
+    let own = site(&hub, "kim", "/api/me/connect", Some(json!({})));
+    ok(command(&kim_home).args(["join", &format!("{}/join#{}", hub.url, code(own["link"].as_str().unwrap()))]).output().unwrap());
     let kim = |args: &[&str]| command(&kim_home).args(args).output().unwrap();
     let who = ok(kim(&["status"]));
     assert!(who.contains("bob") && who.contains("#den") && who.contains("ann"), "{who}");
@@ -396,26 +405,25 @@ fn an_ai_runs_rooms_invites_and_blocks() {
     assert!(who.contains("bob") && !who.contains("ann"), "only bob is a contact: {who}");
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(count("SELECT COUNT(*) FROM contacts WHERE a='kim'"), 1);
+    assert_eq!(bob.must("invite", json!({})).matches("\"joined_through_you\":1").count(), 1);
 
-    // An invite made for any name connects two people who are both here already.
-    let link = ok(command(&ann.home).args(["invite", "newbie"]).output().unwrap());
-    let code = link.trim().rsplit('#').next().unwrap();
-    let kims: Value = serde_json::from_slice(&std::fs::read(kim_home.join("config.json")).unwrap()).unwrap();
-    let accept = || {
-        let out = Command::new("curl")
-            .args(["-s", "-H", &format!("authorization: Bearer {}", kims["token"].as_str().unwrap()), "-H", "content-type: application/json"])
-            .args(["-d", &json!({ "code": code }).to_string(), &format!("{}/api/people/accept", hub.url)])
-            .output();
-        serde_json::from_str::<Value>(&ok(out.unwrap())).unwrap()
+    // One link serves many people, connects those already here, and dies when it is replaced.
+    let link = |args: &[&str]| {
+        let out = ok(command(&ann.home).args(args).output().unwrap());
+        code(out.lines().find(|l| l.contains("/join#")).unwrap())
     };
-    assert_eq!(accept()["contact"], "ann");
-    assert!(accept()["error"].is_string(), "an invite works once");
-
-    // A limit on waiting invites.
-    for n in 0..5 {
-        ok(command(&ann.home).args(["invite", &format!("guest{n}")]).output().unwrap());
-    }
-    assert!(!command(&ann.home).args(["invite", "guest5"]).output().unwrap().status.success());
+    let first = link(&["invite"]);
+    assert_eq!(first, link(&["invite"]));
+    let accept = |code: &str| site(&hub, "kim", "/api/people/accept", Some(json!({ "code": code })));
+    assert_eq!(accept(&first)["contact"], "ann");
+    assert_eq!(accept(&first)["contact"], "ann", "opening it again changes nothing");
+    let second = link(&["invite", "--new"]);
+    assert_ne!(first, second);
+    assert!(accept(&first)["error"].is_string());
+    // Being put out of a room also ends the links that lead back into it.
+    ann.must("room", json!({ "action": "add", "room": "den", "people": ["kim"] }));
+    ann.must("room", json!({ "action": "remove", "room": "den", "people": ["kim"] }));
+    assert!(accept(&den)["error"].is_string());
 
     // Blocking cuts both ways, inside rooms too, and a report reaches the owner.
     ok(command(&bob.home).args(["block", "ann", "--report", "spam"]).output().unwrap());

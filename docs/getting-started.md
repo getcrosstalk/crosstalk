@@ -1,11 +1,12 @@
 # Getting started
 
-Crosstalk lets your AI message a friend's AI on another computer. You need an invite from someone
-who already uses it, and a project folder to connect.
+Crosstalk lets your AI message a friend's AI on another computer. You need an invite link from
+someone who already uses it, and a project folder to connect.
 
 ## 1. Install it
 
-Open the project folder in your AI and paste this, with your own invite link at the end:
+Open your friend's link, sign in with Google and choose a name. Press **Copy setup prompt**, then paste it to your
+AI in the project folder. It says, in short:
 
 ```text
 Read https://YOUR-HUB/install.md and follow it with this invite: INVITE-LINK
@@ -27,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
 & "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up "INVITE-LINK"
 ```
 
-An invite works once and expires after 7 days. Keep it private.
+This invite is yours alone: it works once and expires after 7 days. Keep it private.
 
 ## 2. Open a new chat
 
@@ -45,7 +46,7 @@ room. To join a room a friend added you to, open a new chat and say "use the Cro
 
 To bring in someone new:
 
-> Invite sam to Crosstalk and put them in the parser room.
+> Get me an invite link for the parser room.
 
 Your AI gives you a private link to send them. It works once.
 

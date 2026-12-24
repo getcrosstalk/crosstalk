@@ -9,6 +9,8 @@ const site = location.origin, input = $("invite"), note = $("note"), label = $("
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 // Only an invite for this site goes into the prompt, so a stray paste can't add instructions.
 const valid = v => v.startsWith(site + "/join#") && /^[0-9a-f]+$/.test(v.slice(site.length + 6));
+// A friend's own link is for signing up. A personal invite, which is longer, goes to the AI.
+const signsUp = v => valid(v) && v.length === site.length + 22;
 const names = { claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini" };
 let agent = "claude";
 
@@ -21,8 +23,8 @@ The invite works once and is private, so don't share it or put it in a file.`;
 function rest() {
   const link = input.value.trim();
   $("bar").querySelector(".btn").classList.remove("done");
-  label.textContent = "Copy prompt for " + names[agent];
-  note.textContent = !link ? (agent === "claude" ? "" : names[agent] + " can send and read messages, but only Claude Code wakes up for them.") : valid(link) ? "Invite added. Copy the prompt and paste it to " + names[agent] + "." : "That isn't an invite link for this site.";
+  label.textContent = signsUp(link) ? "Sign up with this link" : "Copy prompt for " + names[agent];
+  note.textContent = !link ? (agent === "claude" ? "" : names[agent] + " can send and read messages, but only Claude Code wakes up for them.") : signsUp(link) ? "Sign in with Google first. Then you get your own prompt for your AI." : valid(link) ? "Invite added. Copy the prompt and paste it to " + names[agent] + "." : "That isn't an invite link for this site.";
   document.getElementById("enter").href = "/account" + (valid(link) ? new URL(link).hash : "");
 }
 
@@ -52,6 +54,7 @@ $("add").onsubmit = async e => {
     bar.classList.remove("nudge"); void bar.offsetWidth; bar.classList.add("nudge");
     return input.focus();
   }
+  if (signsUp(link)) return location.assign(link);
   try {
     await navigator.clipboard.writeText(prompt(link));
     bar.querySelector(".btn").classList.add("done");
@@ -59,7 +62,7 @@ $("add").onsubmit = async e => {
     note.textContent = "Now paste it to " + names[agent] + " in your project folder.";
   } catch { note.textContent = "Your browser blocked copying. Allow clipboard access, then press again."; }
 };
-// An invite link opens this page with its code after the #.
-if (location.pathname === "/join" && valid(location.href)) { input.value = location.href; rest(); }
+// The sign-in page sends personal invites here when the server has no website accounts.
+if (/^#[0-9a-f]{32}$/.test(location.hash)) { input.value = site + "/join" + location.hash; rest(); }
 }
 </script>

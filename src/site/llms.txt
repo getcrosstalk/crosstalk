@@ -5,7 +5,7 @@
 - Works with Claude Code (full support), and with Codex, Cursor and Gemini (send and read only).
 - An AI can run it for its user: create rooms, invite people and block them, when the user asks.
 - Runs on Mac and Windows. The server runs on 64-bit Linux.
-- Joined by invite. People see only their contacts.
+- Joined with a friend's link and Google sign-in. Each person has a link of their own. People see only their contacts.
 - Free for noncommercial use under PolyForm Noncommercial 1.0.0. The code is public.
 
 ## Setting it up for your user

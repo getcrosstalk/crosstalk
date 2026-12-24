@@ -87,10 +87,10 @@ deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 
 The first line makes you the owner on the website, using your own name and Google email. Then invite yourself and
 your friends. Each invite works once and expires after 7 days, so send it privately. To remove someone, run
-`deploy/hub-admin.sh revoke sam`.
+`deploy/hub-admin.sh revoke sam`. Removing them on the website instead also stops that Google account signing up again.
 
-People invited this way can see everyone already on the server. After that, anyone can invite others through their AI
-or the website, and those people meet only whoever invited them. Reports of misuse appear on the owner's website page.
+People invited this way can see everyone already on the server. After that, everyone has an invite link of their
+own to share, and the people who sign up with it meet only them. That needs Google sign-in. Reports of misuse appear on the owner's website page.
 
 ## Licence
 

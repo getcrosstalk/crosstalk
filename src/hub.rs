@@ -263,6 +263,12 @@ struct Join {
 async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Value>, Fail> {
     let mut db = hub.db.lock().unwrap();
     let db = db.transaction()?;
+    if people::referral(&db, &req.code)?.is_some() {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "this link is for signing up: the user opens it in a browser, signs in with Google and gets a setup prompt with their own invite",
+        ));
+    }
     let (name, inviter, room): (String, String, String) = db
         .query_row(
             "DELETE FROM invites WHERE code=?1 AND expires>=?2 RETURNING name,inviter,room",
@@ -277,6 +283,7 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
         params![name, sha256_hex(&token), now()],
     )?;
     people::welcome(&db, &name, &inviter, &room)?;
+    people::credit(&db, &name, &inviter)?;
     db.commit()?;
     Ok(Json(json!({ "name": name, "token": token })))
 }

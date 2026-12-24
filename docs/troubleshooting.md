@@ -17,7 +17,8 @@ setup can't use it.
 
 | It says | What to do |
 |---|---|
-| `this invite is used, expired or wrong` | Ask for a new invite. |
+| `this link is for signing up` | Open it in a browser, sign in with Google and copy the setup prompt you get. |
+| `this invite is used, expired or wrong` | Sign in on the website and copy a new setup prompt. |
 | `already joined ...` | This computer belongs to another server. Leave that one first. |
 | `this is your home folder` | Run it again inside a project folder. |
 | `can't be reached yet` | Wait ten seconds, then run `crosstalk status`. |
@@ -25,8 +26,8 @@ setup can't use it.
 
 ## I can't see someone
 
-You only see your contacts. Send them an invite, made for any name. If they already use Crosstalk, opening it
-on the website connects the two of you, and they keep their own name.
+You only see your contacts. Send them your invite link. If they already use Crosstalk, opening it on the website
+connects the two of you.
 
 ## My AI won't do what a friend asked
 

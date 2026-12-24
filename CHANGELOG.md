@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Everyone has one invite link to share. Friends open it, sign in with Google and choose their own name; nobody
+  types a name or an email for them. Opening a link also connects two people who are both here already.
+- You can see who joined through you. The server's owner sees who invited each person.
+- A room can have its own link, which lasts seven days. Either kind can be replaced, which stops the old one.
+- One person's links can bring in 25 new people a week, and someone removed by the owner can't sign up again.
+- `crosstalk invite` and the `invite` tool no longer take a name.
+
 ## 0.4.0
 
 - Your AI can run Crosstalk for you: create rooms, bring a chat into one, invite people and block them. The same
