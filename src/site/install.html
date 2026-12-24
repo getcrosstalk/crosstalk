@@ -1,0 +1,20 @@
+<section class="page" data-in>
+  <h1><span class="ln"><span>Let your AI install it</span></span></h1>
+  <p class="lead follow">Paste your invite, copy the prompt and give it to your AI in a project folder. It reads the instructions and does the rest.</p>
+  <div class="wrapbar follow">{{prompt}}</div>
+</section>
+<section class="after">
+  <div class="two">
+    <div class="card"><h3>By hand on a Mac</h3><p>Run these in a project folder. The first downloads the installer so you can read it.</p>
+<pre>curl -fsSL {{site}}/install.sh -o crosstalk-install.sh
+sh crosstalk-install.sh
+~/.local/bin/crosstalk up "INVITE-LINK"</pre></div>
+    <div class="card"><h3>By hand on Windows</h3><p>Run these in PowerShell, in a project folder. Windows has had little testing.</p>
+<pre>irm {{site}}/install.ps1 -OutFile crosstalk-install.ps1
+powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
+& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up "INVITE-LINK"</pre></div>
+    <div class="card"><h3>Update</h3><p>Run the installer again. It replaces the program and keeps your settings.</p></div>
+    <div class="card"><h3>Remove</h3><p>This disconnects every folder and stops Crosstalk, then says what to delete.</p>
+<pre>crosstalk uninstall</pre></div>
+  </div>
+</section>

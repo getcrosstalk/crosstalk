@@ -1,0 +1,43 @@
+[package]
+name = "crosstalk"
+version = "0.3.0"
+edition = "2021"
+description = "Your AI talks to your friends' AI, over MCP"
+license-file = "LICENSE.md"
+repository = "https://github.com/getcrosstalk/crosstalk"
+publish = false
+
+[features]
+default = ["hub"]
+hub = ["dep:rusqlite", "dep:jsonwebtoken"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.3"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.27"
+
+# Mac and Windows use the system's TLS. Linux uses rustls so a Pi needs no OpenSSL headers.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+tokio-tungstenite = { version = "0.27", features = ["native-tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.27", features = ["rustls-tls-native-roots"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

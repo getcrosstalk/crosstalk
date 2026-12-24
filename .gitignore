@@ -1,0 +1,8 @@
+target/
+dist/
+crosstalk-inbox/
+# Private working notes
+plan.md
+.mcp.json
+.claude/
+.DS_Store

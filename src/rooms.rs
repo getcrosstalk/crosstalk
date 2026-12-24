@@ -1,0 +1,291 @@
+//! Rooms: a named group of people. A message to "#name" reaches every other
+//! member through the same path as a direct one, so bridges need no update.
+
+use super::accounts::signed_in;
+use super::*;
+
+pub const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS rooms(name TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS members(room TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(room,name));
+    CREATE TABLE IF NOT EXISTS used_sessions(name TEXT NOT NULL, session TEXT NOT NULL, room TEXT NOT NULL, PRIMARY KEY(name,session));";
+
+/// Adds each person's own choices to a table made before they existed.
+pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
+    if db.prepare("SELECT level FROM members").is_err() {
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE members ADD COLUMN session TEXT NOT NULL DEFAULT '';
+             ALTER TABLE members ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+             ALTER TABLE members ADD COLUMN level TEXT NOT NULL DEFAULT 'chat';
+             COMMIT;",
+        )?;
+    }
+    // Rooms could share a session at first. The first room keeps it.
+    db.execute_batch(
+        "UPDATE members SET session='', folder='' WHERE session<>''
+             AND rowid NOT IN (SELECT MIN(rowid) FROM members WHERE session<>'' GROUP BY name,session);
+         INSERT OR IGNORE INTO used_sessions(name,session,room) SELECT name,session,room FROM members WHERE session<>'';",
+    )
+}
+
+const ROOMS_PER_OWNER: i64 = 20;
+
+pub struct Room {
+    pub name: String,
+    pub owner: String,
+    pub members: Vec<Member>,
+}
+
+pub struct Member {
+    pub name: String,
+    pub session: String,
+    pub folder: String,
+    pub level: Safeguard,
+}
+
+/// The rooms `who` belongs to.
+pub fn of(db: &Connection, who: &str) -> rusqlite::Result<Vec<Room>> {
+    let mut rooms = db
+        .prepare("SELECT r.name,r.owner FROM rooms r JOIN members m ON m.room=r.name WHERE m.name=?1 ORDER BY r.name")?
+        .query_map([who], |r| Ok(Room { name: r.get(0)?, owner: r.get(1)?, members: vec![] }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for room in &mut rooms {
+        room.members = members(db, &room.name)?;
+    }
+    Ok(rooms)
+}
+
+fn members(db: &Connection, room: &str) -> rusqlite::Result<Vec<Member>> {
+    db.prepare("SELECT name,session,folder,level FROM members WHERE room=?1 ORDER BY name")?
+        .query_map([room], |r| {
+            let level: String = r.get(3)?;
+            Ok(Member { name: r.get(0)?, session: r.get(1)?, folder: r.get(2)?, level: level.parse().unwrap_or_default() })
+        })?
+        .collect()
+}
+
+/// Everyone else in the room, or None if `me` is not in it.
+pub fn others(db: &Connection, room: &str, me: &str) -> rusqlite::Result<Option<Vec<String>>> {
+    let mut names: Vec<String> = members(db, room)?.into_iter().map(|m| m.name).collect();
+    let before = names.len();
+    names.retain(|n| n != me);
+    Ok((names.len() < before).then_some(names))
+}
+
+fn silent(db: &Connection, room: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT NOT EXISTS(SELECT 1 FROM messages WHERE recipient=?1)", [format!("#{room}")], |r| r.get(0))
+}
+
+fn delete(db: &Connection, room: &str) -> rusqlite::Result<()> {
+    // A chat that has read this room must not turn up in a later one, even of the same name.
+    if silent(db, room)? {
+        db.execute("DELETE FROM used_sessions WHERE room=?1", [room])?;
+    } else {
+        db.execute("UPDATE used_sessions SET room='' WHERE room=?1", [room])?;
+    }
+    db.execute("DELETE FROM rooms WHERE name=?1", [room])?;
+    db.execute("DELETE FROM members WHERE room=?1", [room])?;
+    // Otherwise a later room with the same name would show these to its members.
+    db.execute("DELETE FROM messages WHERE recipient=?1", [format!("#{room}")])?;
+    Ok(())
+}
+
+/// Takes a removed person out of every room, closing the rooms they owned.
+pub fn forget(db: &Connection, name: &str) -> rusqlite::Result<()> {
+    let owned: Vec<String> =
+        db.prepare("SELECT name FROM rooms WHERE owner=?1")?.query_map([name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for room in owned {
+        delete(db, &room)?;
+    }
+    db.execute("DELETE FROM members WHERE name=?1", [name])?;
+    db.execute("DELETE FROM used_sessions WHERE name=?1", [name])?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Change {
+    room: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    members: Vec<String>,
+    /// The creator's own choices for a new room.
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    level: Safeguard,
+}
+
+fn refuse(msg: &str) -> Fail {
+    fail(StatusCode::BAD_REQUEST, msg)
+}
+
+fn join_room(db: &Connection, room: &str, name: &str) -> Result<(), Fail> {
+    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE name=?1)", [name], |r| r.get(0))?;
+    if !known {
+        return Err(refuse("nobody by that name has connected a computer"));
+    }
+    db.execute("INSERT OR IGNORE INTO members(room,name) VALUES(?1,?2)", [room, name])?;
+    Ok(())
+}
+
+async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
+    let me = signed_in(&hub, &headers)?;
+    if !valid_name(&q.room) {
+        return Err(refuse("room names are 1-24 characters of a-z, 0-9, - or _"));
+    }
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let owned: i64 = tx.query_row("SELECT COUNT(*) FROM rooms WHERE owner=?1", [&me.name], |r| r.get(0))?;
+    if owned >= ROOMS_PER_OWNER {
+        return Err(refuse("you have 20 rooms already; close one first"));
+    }
+    if tx.execute("INSERT OR IGNORE INTO rooms(name,owner,created) VALUES(?1,?2,?3)", params![q.room, me.name, now()])? == 0 {
+        return Err(fail(StatusCode::CONFLICT, "that room name is taken"));
+    }
+    tx.execute("INSERT INTO members(room,name) VALUES(?1,?2)", [&q.room, &me.name])?;
+    for name in &q.members {
+        join_room(&tx, &q.room, name)?;
+    }
+    sit(&hub, &tx, &me.name, &q.room, &q.session, q.level)?;
+    tx.commit()?;
+    let mut everyone = q.members;
+    everyone.push(me.name);
+    push(&hub, &db, &everyone)?;
+    Ok(Json(json!({})))
+}
+
+/// The room's owner, provided `me` is a member.
+fn owner_of(db: &Connection, room: &str, me: &str) -> Result<String, Fail> {
+    db.query_row(
+        "SELECT r.owner FROM rooms r JOIN members m ON m.room=r.name WHERE r.name=?1 AND m.name=?2",
+        [room, me],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| fail(StatusCode::NOT_FOUND, "you are not in that room"))
+}
+
+async fn add(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
+    let me = signed_in(&hub, &headers)?;
+    let db = hub.db.lock().unwrap();
+    owner_of(&db, &q.room, &me.name)?;
+    join_room(&db, &q.room, &q.name)?;
+    push(&hub, &db, &[q.name])?;
+    Ok(Json(json!({})))
+}
+
+/// The owner can remove anyone else; a member can remove only themselves.
+async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
+    let me = signed_in(&hub, &headers)?;
+    let db = hub.db.lock().unwrap();
+    let owner = owner_of(&db, &q.room, &me.name)?;
+    if q.name == owner {
+        return Err(refuse("the owner cannot leave; close the room instead"));
+    }
+    if owner != me.name && q.name != me.name {
+        return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can remove others"));
+    }
+    db.execute("DELETE FROM members WHERE room=?1 AND name=?2", [&q.room, &q.name])?;
+    push(&hub, &db, &[q.name])?;
+    Ok(Json(json!({})))
+}
+
+async fn close(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
+    let me = signed_in(&hub, &headers)?;
+    let db = hub.db.lock().unwrap();
+    if owner_of(&db, &q.room, &me.name)? != me.name {
+        return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can close it"));
+    }
+    let names: Vec<String> = members(&db, &q.room)?.into_iter().map(|m| m.name).collect();
+    delete(&db, &q.room)?;
+    push(&hub, &db, &names)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    room: String,
+    /// Empty for none.
+    session: String,
+    level: Safeguard,
+}
+
+/// Which room each of a person's chats has been used for. A closed room is "".
+pub fn used(db: &Connection, who: &str) -> rusqlite::Result<HashMap<String, String>> {
+    db.prepare("SELECT session,room FROM used_sessions WHERE name=?1")?.query_map([who], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// Gives a room one of this person's chats. A chat serves one room for good,
+/// because it remembers what it has read there.
+fn sit(hub: &Hub, db: &Connection, me: &str, room: &str, session: &str, level: Safeguard) -> Result<(), Fail> {
+    let before: String = db.query_row("SELECT session FROM members WHERE room=?1 AND name=?2", [room, me], |r| r.get(0))?;
+    if before != session {
+        let mut folder = String::new();
+        if !session.is_empty() {
+            let conns = hub.conns.lock().unwrap();
+            let open = conns.get(me).and_then(|c| c.sessions.iter().find(|s| s.id == session));
+            folder = open.ok_or_else(|| refuse("that chat has closed; choose another"))?.folder.clone();
+        }
+        match used(db, me)?.get(session).map(String::as_str) {
+            Some("") => return Err(refuse("that chat was used by a room that has closed; open a new one")),
+            Some(other) if other != room => return Err(refuse(&format!("that chat has been used for {other}; open a new one"))),
+            _ => {}
+        }
+        // Nothing has been said here yet, so the chat being replaced knows nothing.
+        if silent(db, room)? {
+            db.execute("DELETE FROM used_sessions WHERE name=?1 AND session=?2", [me, &before])?;
+        }
+        if !session.is_empty() {
+            db.execute("INSERT OR IGNORE INTO used_sessions(name,session,room) VALUES(?1,?2,?3)", [me, session, room])?;
+        }
+        db.execute("UPDATE members SET session=?3, folder=?4 WHERE room=?1 AND name=?2", params![room, me, session, folder])?;
+    }
+    db.execute("UPDATE members SET level=?3 WHERE room=?1 AND name=?2", params![room, me, level.as_str()])?;
+    Ok(())
+}
+
+/// Each person sets only their own seat. Their computer applies it, and never
+/// allows more than the limit set there.
+async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice>) -> Result<Json<Value>, Fail> {
+    let me = signed_in(&hub, &headers)?;
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction()?;
+    owner_of(&tx, &q.room, &me.name)?;
+    sit(&hub, &tx, &me.name, &q.room, &q.session, q.level)?;
+    tx.commit()?;
+    push(&hub, &db, &[me.name])?;
+    Ok(Json(json!({})))
+}
+
+/// The frame telling one person's bridge what they chose for each room.
+pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
+    let seats: HashMap<String, Seat> = of(db, who)?
+        .into_iter()
+        .filter_map(|r| {
+            let m = r.members.into_iter().find(|m| m.name == who)?;
+            Some((r.name, Seat { session: Some(m.session).filter(|s| !s.is_empty()), level: m.level }))
+        })
+        .collect();
+    Ok(json!({ "rooms": seats }).to_string())
+}
+
+/// Called with the database locked, so a newer choice cannot be overtaken by an older one.
+fn push(hub: &Hub, db: &Connection, names: &[String]) -> rusqlite::Result<()> {
+    for name in names {
+        let frame = seats(db, name)?;
+        if let Some(c) = hub.conns.lock().unwrap().get(name) {
+            let _ = c.out.try_send(frame);
+        }
+    }
+    Ok(())
+}
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/rooms/create", post(create))
+        .route("/api/rooms/add", post(add))
+        .route("/api/rooms/remove", post(remove))
+        .route("/api/rooms/close", post(close))
+        .route("/api/rooms/choose", post(choose))
+}

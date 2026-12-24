@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#dfdedb">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400..600&family=Funnel+Sans:wght@400..600&family=DM+Mono&display=swap" rel="stylesheet">
+<script>document.documentElement.classList.add("js")</script>
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><a class="brand" href="/">Crosstalk</a><nav aria-label="Pages"><a href="/how"{{on:how}}>How it works</a><a href="/security"{{on:security}}>Security</a><a href="/install"{{on:install}}>Install</a></nav><a class="btn" id="enter" href="/account">Sign in or join</a></header>
+<main id="main">
+{{body}}</main>
+<footer class="foot"><a class="brand" href="/">Crosstalk</a><a href="/how">How it works</a><a href="/security">Security</a><a href="/install">Install</a><a href="/privacy">Privacy</a>{{source}}
+<p>Paintings by Albert Bierstadt and Thomas Cole, The Metropolitan Museum of Art, public domain.</p></footer>
+{{extra}}<script>
+// Headings and pictures settle in once, when they are first seen.
+const seen = new IntersectionObserver(list => { for (const e of list) if (e.isIntersecting) { seen.unobserve(e.target); e.target.classList.add("in"); e.target.dispatchEvent(new Event("seen")); } }, { threshold: .12 });
+document.querySelectorAll("[data-in]").forEach(e => seen.observe(e));
+// The first screen starts at once: measuring it first gives the transition somewhere to start from.
+const first = document.querySelector("[data-in]");
+if (first) { first.getBoundingClientRect(); first.classList.add("in"); }
+</script>
+</body>
+</html>

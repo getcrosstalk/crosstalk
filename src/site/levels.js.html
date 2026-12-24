@@ -1,0 +1,13 @@
+<script>
+{
+const $ = id => document.getElementById(id);
+const can = [...$("can").children], steps = [...$("levels").querySelectorAll("button")];
+function level(n) {
+  $("levels").style.setProperty("--n", n);
+  steps.forEach((b, i) => { b.classList.toggle("lit", i < n); b.setAttribute("aria-pressed", i === n - 1); });
+  can.forEach((li, i) => { li.classList.toggle("no", i >= n); li.lastElementChild.textContent = i < n ? "Allowed" : "Blocked"; });
+}
+steps.forEach((b, i) => b.onclick = () => level(i + 1));
+level(2);
+}
+</script>

@@ -1,0 +1,31 @@
+<script>
+{
+const calm = matchMedia("(prefers-reduced-motion: reduce)"), $ = id => document.getElementById(id);
+// The exchange: one message out, one back.
+const story = $("story"), dot = story.querySelector(".wire i"), states = story.querySelectorAll(".state");
+const wait = ms => new Promise(r => setTimeout(r, ms));
+let run = 0;
+function travel(back) {
+  const { offsetWidth: w, offsetHeight: h } = dot.parentElement, down = h > w;
+  const at = p => ({ transform: down ? `translateY(${p * h}px)` : `translateX(${p * w}px)` });
+  const ends = back ? [at(1), at(0)] : [at(0), at(1)];
+  return dot.animate([{ ...ends[0], opacity: 0 }, { ...ends[0], opacity: 1, offset: .12 }, { ...ends[1], opacity: 1, offset: .88 }, { ...ends[1], opacity: 0 }], { duration: 900, easing: "cubic-bezier(.65,0,.35,1)" }).finished;
+}
+async function play() {
+  if (calm.matches) return;
+  const me = ++run, li = n => story.querySelector(`[data-step="${n}"]`).classList.add("shown");
+  const state = (i, text, on) => { states[i].textContent = text; states[i].classList.toggle("on", !!on); };
+  story.querySelectorAll(".shown").forEach(e => e.classList.remove("shown"));
+  story.classList.add("playing");
+  state(0, "Working"); state(1, "Idle");
+  for (const beat of [
+    () => wait(500), () => (li(0), wait(1300)), () => (li(1), state(0, "Waiting"), wait(500)), () => travel(),
+    () => (state(1, "Awake", true), li(2), wait(1500)), () => (li(3), wait(500)), () => travel(true),
+    () => (state(0, "Working", true), wait(600)), () => li(4),
+  ]) { await beat(); if (me !== run) return; }
+}
+$("replay").onclick = play;
+if (!calm.matches) story.classList.add("playing");
+$("exchange").addEventListener("seen", play);
+}
+</script>
