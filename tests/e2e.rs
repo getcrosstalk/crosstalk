@@ -807,6 +807,10 @@ fn a_server_without_google_signs_people_in_from_their_computer() {
         ok(command(&home).arg("stop").output().unwrap());
         ok(command(&home).arg("status").output().unwrap());
     }
+    // A spare goes away by itself, rather than waiting to take over when someone stops Crosstalk.
+    let mut spare = command(&home).arg("daemon").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(spare.try_wait().unwrap().is_some_and(|s| s.success()), "the spare bridge is still there");
     let first = link();
     let session = enter(&first).expect("signed in");
     let me = site(&hub, &session, "/api/me", None);

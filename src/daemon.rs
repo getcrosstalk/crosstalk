@@ -176,14 +176,18 @@ pub async fn run() -> Result<()> {
         .truncate(false)
         .write(true)
         .open(home().join("daemon.lock"))?;
-    // One that was just told to stop holds it a moment longer.
+    // One that was just told to stop holds it a moment longer. One that still answers is
+    // here to stay, and a spare must not take over from it when someone stops Crosstalk.
     let mut tries = 0;
     while lock.try_lock().is_err() {
         tries += 1;
-        if tries > 30 {
+        if tries > 30 || Local::running().await.is_some() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if tries > 0 && stop_marker().exists() {
+        return Ok(());
     }
 
     let mut inbox = Inbox::default();
