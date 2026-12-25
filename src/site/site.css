@@ -24,7 +24,10 @@ header a:not(.btn):hover{background-size:100% 1px}
 header a.brand:not(.btn){font:500 24px "Funnel Display",sans-serif;letter-spacing:-.03em;margin-right:auto}
 
 .hero{position:relative;min-height:max(720px,100svh);padding:clamp(130px,19vh,190px) 24px 48px;display:flex;flex-direction:column;align-items:center;text-align:center;overflow:clip;isolation:isolate}
-.sky{position:absolute;inset:0;z-index:-1;overflow:clip}
+/* Text over a painting sits in a layer of its own. With the painting at a negative z-index instead,
+   Safari can draw a moving painting over the text. */
+.sky{position:absolute;inset:0;overflow:clip}
+.hero>:not(.sky),.canvas>:not(img){position:relative;z-index:1}
 /* the slight enlargement crops the dark edges of the scans */
 .sky img,.canvas>img{transform:scale(1.03)}
 .sky img{width:100%;height:100%;object-fit:cover;object-position:50% 100%}
@@ -45,7 +48,9 @@ header a.brand:not(.btn){font:500 24px "Funnel Display",sans-serif;letter-spacin
 .agents{position:relative;display:inline-flex;margin-top:18px;padding:4px;border-radius:14px;background:rgb(38 37 30/.82)}
 .agents button{position:relative;min-height:40px;padding:0 18px;border:0;background:none;border-radius:10px;color:#eceae4;font-size:15px;font-weight:500;cursor:pointer;transition:color .2s}
 .agents button[aria-pressed=true]{color:var(--ink)}
-.agents i{position:absolute;left:0;top:4px;height:40px;width:0;border-radius:10px;background:var(--paper);transition:transform .32s var(--ease),width .32s var(--ease)}
+.agents i{position:absolute;left:0;top:4px;height:40px;width:0;border-radius:10px;background:var(--paper)}
+/* only a click slides it: on load it is already in place, or the dark label would flash on the dark bar */
+.agents .slides{transition:transform .32s var(--ease),width .32s var(--ease)}
 .note{min-height:26px;margin:14px auto 0;width:fit-content;max-width:100%;padding:3px 12px;border-radius:9px;background:var(--paper);font-size:15px}
 .note:empty{visibility:hidden}
 @keyframes nudge{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
@@ -58,7 +63,7 @@ section{padding:clamp(72px,10vh,120px) var(--gut)}
 
 /* two sessions */
 .canvas{position:relative;border-radius:24px;overflow:clip;isolation:isolate;padding:clamp(24px,5vw,72px);display:grid;grid-template-columns:1fr 120px 1fr;align-items:center;min-height:540px}
-.canvas>img{position:absolute;inset:0;z-index:-1;width:100%;height:100%;object-fit:cover}
+.canvas>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .win{background:var(--paper);border-radius:16px;min-height:330px;display:flex;flex-direction:column;box-shadow:0 30px 50px -24px rgb(20 20 10/.6)}
 .win header,.win .bartop{position:static;display:flex;justify-content:space-between;padding:16px 20px;border-bottom:1px solid #dddbd4;font-weight:500}
 .win .state{color:var(--muted);font-weight:400}
@@ -102,8 +107,6 @@ section{padding:clamp(72px,10vh,120px) var(--gut)}
   .js .hero .lead,.js .hero .add,.js .follow{opacity:0;transform:translateY(16px)}
   .js .hero.in .lead,.js .hero.in .add,.js .in .follow{opacity:1;transform:none;transition:opacity .7s .22s,transform .9s .22s var(--ease)}
   .js .hero.in .add{transition-delay:.34s}
-  .js .sky img{transform:scale(1.09)}
-  .js .in .sky img,.js .in>.sky img{transform:scale(1.03);transition:transform 2.4s var(--ease)}
   .js .canvas{clip-path:inset(9% 7% round 24px)}
   .js .canvas>img{transform:scale(1.12)}
   .js .in .canvas{clip-path:inset(0 round 24px);transition:clip-path 1.2s var(--ease)}

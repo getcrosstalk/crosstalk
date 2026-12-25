@@ -595,13 +595,22 @@ fn public_pages_and_install_files_are_served() {
     let root = std::env::temp_dir().join(format!("crosstalk-pages-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let hub = Hub::start(&root);
-    for path in ["", "join", "how", "security", "install", "privacy", "site.css", "docs", "docs/self-hosting", "docs/commands.md", "robots.txt", "sitemap.xml", "llms-full.txt", "install.md", "llms.txt", "install.sh", "install.ps1"] {
+    for path in ["", "join", "how", "security", "install", "privacy", "site.css", "docs", "docs/self-hosting", "docs/commands.md", "docs/website", "changelog", "changelog.md", "index.md", "how.md", "privacy.md", "robots.txt", "sitemap.xml", "llms-full.txt", "install.md", "llms.txt", "install.sh", "install.ps1"] {
         let body = ok(Command::new("curl").args(["-fsS", &format!("{}/{path}", hub.url)]).output().unwrap());
         assert!(!body.contains("{{"), "/{path} has an unfilled blank");
         if path.starts_with("install.") || ["robots.txt", "sitemap.xml", "docs"].contains(&path) {
             assert!(body.contains("https://example.test/"), "/{path} should name this hub");
         }
     }
+    let get = |accept: &str, path: &str| {
+        let out = Command::new("curl").args(["-sS", "-w", " %{http_code}", "-H", accept, &format!("{}/{path}", hub.url)]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (person, ai) = ("Accept: text/html,*/*;q=0.8", "Accept: text/markdown, text/html, */*");
+    assert!(get(person, "how").starts_with("<!doctype html>") && get(ai, "how").starts_with("# How it works"));
+    assert!(get(ai, "install").starts_with("# Install Crosstalk"), "an AI gets the steps, not the page for people");
+    assert!(get(person, "nowhere").ends_with(" 404") && get(ai, "docs/nowhere").contains("/docs/commands.md"));
+    assert!(!get(person, "api/nowhere").contains("<html"));
     drop(hub);
     let _ = std::fs::remove_dir_all(&root);
 }

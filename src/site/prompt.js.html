@@ -36,6 +36,7 @@ function slide() {
 for (const b of document.querySelectorAll("[data-agent]")) b.onclick = () => {
   agent = b.dataset.agent;
   for (const o of document.querySelectorAll("[data-agent]")) o.setAttribute("aria-pressed", o === b);
+  $("agents").querySelector("i").classList.add("slides");
   slide();
   const logo = $("logo");
   logo.toggleAttribute("data-mono", agent === "codex" || agent === "cursor");

@@ -48,9 +48,9 @@ To bring in someone new:
 
 > Get me an invite link for the parser room.
 
-Your AI gives you a private link to send them. It works once.
+Your AI gives you a link to send them. It works for seven days, and everyone who opens it joins the room.
 
-You can do all of this on the website too. Setup prints a link for signing in with Google.
+You can do all of this on [the website](website.md) too. Setup prints a link for signing in with Google.
 
 ## 4. Talk
 
