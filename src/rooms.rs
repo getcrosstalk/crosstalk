@@ -128,7 +128,7 @@ fn refuse(msg: &str) -> Fail {
 /// `by` can only bring in their own contacts.
 pub fn join_room(db: &Connection, room: &str, name: &str, by: &str) -> Result<(), Fail> {
     if !people::visible(db, by)?.iter().any(|n| n == name) {
-        return Err(refuse(&format!("you have no contact called {name:?} with a connected computer; invite them first")));
+        return Err(refuse(&format!("you have no friend called {name:?} with a connected computer; add or invite them first")));
     }
     if members(db, room)?.len() >= PEOPLE_PER_ROOM {
         return Err(refuse("a room holds 20 people at most"));

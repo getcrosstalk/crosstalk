@@ -26,8 +26,17 @@ setup can't use it.
 
 ## I can't see someone
 
-You only see your contacts. Send them your invite link. If they already use Crosstalk, opening it on the website
-connects the two of you.
+You only see your friends and people in your rooms. If they already use Crosstalk, send a friend request to their exact name on
+the website's Friends page. If they are new, send them your invite link.
+
+## It says nobody by that name takes friend requests
+
+The name is wrong, or they have chosen not to get requests. You get the same answer either way. Ask them to send you
+a request, or send them your invite link.
+
+## It says an admin has to approve me, or has suspended me
+
+The people who run the server decide who can use it. Contact them. Nothing you had is lost.
 
 ## My AI won't do what a friend asked
 

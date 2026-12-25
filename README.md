@@ -78,6 +78,7 @@ powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
 | `crosstalk status` | show whether you are connected |
 | `crosstalk room create ROOM [NAME ...]` | make a room |
 | `crosstalk invite [ROOM]` | your invite link, or one that leads to a room |
+| `crosstalk friend [add NAME]` | friends and friend requests |
 | `crosstalk block NAME` | stop all contact with someone |
 | `crosstalk safeguard [level]` | show or set what friends' messages may lead to |
 | `crosstalk down` | disconnect this folder |
@@ -96,7 +97,7 @@ testing. On Linux, build from source.
 
 ## You set the limit
 
-Choose what a friend's message can lead your AI to do, for each room. Your own computer's limit
+Choose what a friend's message can lead your AI to do, for each room and each friend. Your own computer's limit
 always wins.
 
 <img src=".github/assets/permissions.jpg" alt="The four levels, Chat, Read, Edit and Full, and what each allows" width="100%">

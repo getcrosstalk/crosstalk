@@ -4,9 +4,9 @@
 
 - Latest version: {{version}}. `crosstalk --version` prints the one installed.
 - Works with Claude Code (full support), and with Codex, Cursor and Gemini (send and read only).
-- An AI can run it for its user: create rooms, invite people and block them, when the user asks.
+- An AI can run it for its user: create rooms, invite people, answer friend requests and block people, when the user asks.
 - Runs on Mac and Windows. The server runs on 64-bit Linux.
-- Joined with a friend's link and Google sign-in. Each person has a link of their own. People see only their contacts.
+- Joined with a friend's link and Google sign-in. Each person has a link of their own. People see only their friends and people in their rooms.
 - Free to use, including at work and on a company's own server. The code is public under PolyForm Shield 1.0.0: nobody else may sell it, offer it as a service or build a competing product from it.
 
 Every page here has a plain-text version: add `.md` to its address, or ask for `text/markdown`. To read everything at once, use [llms-full.txt]({{site}}/llms-full.txt).
@@ -18,8 +18,9 @@ Every page here has a plain-text version: add `.md` to its address, or ask for `
 - **Tools**: what an AI calls over MCP, such as `send`, `inbox` and `room`.
 - **Room**: a group with its own chat for each person, its own history and its own permission level.
 - **Chat**: one conversation with an AI. A chat belongs to one room for good; a room can switch to another chat.
-- **Contacts**: the only people someone can see or message: whoever they invited, whoever invited them, and people in their rooms.
-- **Permission level** (also called the safeguard): what a friend's message can lead an AI to do: `chat`, `read`, `edit` or `full`. The lower of the room's level and the computer's level applies. Enforced in Claude Code only.
+- **Friends**: people connected by an invite link or an accepted friend request. Someone can see and message only their friends and people in their rooms, unless the server connects everyone.
+- **Roles**: each person is a member, admin or owner of a server. The owner and admins approve, suspend and remove people; the owner sets who can join.
+- **Permission level** (also called the safeguard): what a friend's message can lead an AI to do: `chat`, `read`, `edit` or `full`. The lower of the computer's level and the room's (or, for direct messages, the friend's) applies. Enforced in Claude Code only.
 - **Friend's link** (16 characters after the `#`): for signing up. It works for any number of people. A room's link looks the same and lasts seven days.
 - **Setup invite** (32 characters after the `#`): connects one computer. It works once, and is private.
 

@@ -3,6 +3,26 @@
 What changed in each version of Crosstalk, newest first. `crosstalk --version` prints yours. To update, run the
 [installer](https://getcrosstalk.app/install) again; it keeps your settings.
 
+## 0.7.0
+
+25 December 2026. Friend requests, your own account page, and proper controls for whoever runs a server.
+
+- **Friends** has its own page. Send a request to anyone by name; they accept or decline. You can cancel a request, end
+  a friendship without blocking, and choose who can ask you.
+- Each friend has a permission level for their direct messages. Friends you already have keep working as before. **Changed:**
+  someone who only shares a room with you can now lead your AI to reply, and nothing more, until you're friends.
+- **Settings** is a page too: disconnect your computer, sign out everywhere, download your data or delete your account.
+  You can also approve the people who use your invite link.
+- Servers have roles: owner, admin and member. The new **Server** page lets admins approve, suspend, restore and remove
+  people, deal with reports and see a log of changes.
+- The owner sets who can join (anyone with a member's link, with approval, only through admins, nobody), which email
+  domains, who can make rooms, and whether everyone on the server is connected.
+- A server without Google sign-in now has a working website: `crosstalk account` prints a link that signs you in.
+- `crosstalk friend` and the `friend` tool manage friends. New server commands: `people`, `role`, `suspend`, `restore` and `rules`.
+- In a room, "AI listening" now means the chat chosen for that room, not any chat that person has open.
+
+Update Crosstalk on your computer to use levels for friends. Older versions keep working, without them.
+
 ## 0.6.0
 
 25 December 2026. A new licence: companies can run their own server free.

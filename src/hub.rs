@@ -424,7 +424,7 @@ fn recipients(hub: &Hub, me: &str, to: &str) -> Result<(Vec<String>, Vec<String>
         if to != "all" {
             names.retain(|n| n == to);
             if names.is_empty() {
-                return Err(fail(StatusCode::NOT_FOUND, format!("you have no contact called {to:?}")));
+                return Err(fail(StatusCode::NOT_FOUND, format!("you have no friend or room-mate called {to:?}")));
             }
         }
         names

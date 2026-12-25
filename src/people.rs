@@ -467,7 +467,7 @@ async fn block(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Block>)
     // Someone who has only asked to be friends can be blocked too.
     let asked = friends::asked(&db, &me)?.iter().any(|r| r["name"] == q.name.as_str());
     if !asked && !are_friends(&db, &me, &q.name)? && !visible(&db, &me)?.contains(&q.name) && !blocked_by(&db, &me)?.contains(&q.name) {
-        return Err(fail(StatusCode::NOT_FOUND, "you have no contact by that name"));
+        return Err(fail(StatusCode::NOT_FOUND, "nobody you can reach has that name"));
     }
     if let Some(reason) = q.report.as_deref().map(str::trim) {
         if reason.is_empty() || reason.len() > 2000 {

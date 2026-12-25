@@ -195,8 +195,9 @@ fn anchor(heading: &str) -> String {
 /// Turns a file from `docs/` into HTML, with links that work on this site.
 fn markdown(text: &str) -> String {
     let link = |url: &str| -> String {
-        match url.strip_suffix(".md") {
-            Some(slug) if DOCS.iter().any(|d| d.slug == slug) => format!("/docs/{slug}"),
+        let (page, part) = url.split_once('#').map_or((url, String::new()), |(p, h)| (p, format!("#{h}")));
+        match page.strip_suffix(".md") {
+            Some(slug) if DOCS.iter().any(|d| d.slug == slug) => format!("/docs/{slug}{part}"),
             _ => url.into(),
         }
     };
@@ -532,7 +533,7 @@ mod tests {
         let html = markdown("# A `b` c!\n\n[x](permissions.md) [y](https://e.test/z.md)\n\n|a|\n|-|\n|<b>|\n");
         assert!(html.contains("<h1 id=\"a-b-c\">") && html.contains("href=\"/docs/permissions\"") && html.contains("https://e.test/z.md"), "{html}");
         for doc in &DOCS {
-            assert!(!markdown(doc.text).split("href=\"").skip(1).any(|l| !l.starts_with("https") && l.split('"').next().unwrap().ends_with(".md")), "{} links to a page this site does not have", doc.slug);
+            assert!(!markdown(doc.text).split("href=\"").skip(1).any(|l| !l.starts_with("https") && l.split('"').next().unwrap().contains(".md")), "{} links to a page this site does not have", doc.slug);
         }
     }
 }
