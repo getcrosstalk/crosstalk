@@ -246,6 +246,11 @@ async fn command(mut args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    // Otherwise a folder-taking command would connect a folder called "--help".
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let verb = args.remove(0);
     let folder = |args: &[String]| args.first().map(PathBuf::from).map(Ok).unwrap_or_else(std::env::current_dir);
     match verb.as_str() {

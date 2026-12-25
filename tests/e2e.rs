@@ -600,6 +600,8 @@ fn up_sets_everything_up_and_uninstall_undoes_it() {
 
     assert!(!run(&user, &["up", link.trim()]).status.success(), "the home folder is refused");
     assert!(!run(&project, &["up"]).status.success(), "an invite is needed the first time");
+    assert!(ok(run(&project, &["setup", "--help"])).contains("crosstalk up"));
+    assert!(!project.join("--help").exists());
     let first = ok(run(&project, &["up", link.trim()]));
     assert!(first.contains("Joined as ann") && first.contains("NEXT, FOR THE USER"), "{first}");
     assert!(first.contains("https://example.test/account#"), "{first}");
