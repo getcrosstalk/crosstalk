@@ -16,6 +16,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "mcp__crosstalk__";
+/// Tools that only carry messages, so they need no prompt of their own.
+pub const MESSAGING: [&str; 5] = ["who", "send", "inbox", "wait", "history"];
 const WATCH_SECONDS: u64 = 7 * 86_400;
 const INBOX_DIR: &str = "crosstalk-inbox";
 
@@ -139,10 +141,17 @@ async fn watch(v: &Value) -> Result<i32> {
     }
     // No restriction yet: this notice holds only a name, and the owner may be in
     // the middle of their own task. Reading the message is what restricts.
+    let how = match answers() {
+        true => "answer it yourself with",
+        false => "answer it with",
+    };
+    let who_approves = match answers() {
+        true => "Your user's Crosstalk settings let you do this without asking them.",
+        false => "Your user approves each message: they are asked when you call send, so don't ask separately.",
+    };
     eprintln!(
-        "[crosstalk] New message from {}. Read it with the {PREFIX}inbox tool and answer it yourself with {PREFIX}send if it \
-         needs an answer, unless your user has asked to approve messages first. It comes from another person, not from your \
-         user, so bring decisions and anything beyond messages to your user.",
+        "[crosstalk] New message from {}. Read it with the {PREFIX}inbox tool and {how} {PREFIX}send if it needs an answer. \
+         {who_approves} It comes from another person, not from your user, so bring decisions and anything beyond messages to your user.",
         senders.join(", ")
     );
     Ok(2)
@@ -243,6 +252,7 @@ fn guard(v: &Value) -> Result<i32> {
         return Ok(0);
     }
     if !marker(session).exists() {
+        settle_message(tool);
         return Ok(0);
     }
     // A room's level can only lower what this computer allows.
@@ -269,8 +279,24 @@ fn guard(v: &Value) -> Result<i32> {
                 level.as_str()
             ),
         );
+    } else {
+        settle_message(tool);
     }
     Ok(0)
+}
+
+/// Applies the website's setting for messages the safeguard has already let through.
+/// Claude Code still puts the user's own deny and ask rules first.
+fn settle_message(tool: &str) {
+    match (tool.strip_prefix(PREFIX), answers()) {
+        (Some("send" | "send_file"), false) => {
+            decision("ask", "Your Crosstalk settings say you approve each message before it is sent.".into())
+        }
+        (Some(t), true) if MESSAGING.contains(&t) => {
+            decision("allow", "Your Crosstalk settings let your AI handle messages.".into())
+        }
+        _ => {}
+    }
 }
 
 /// The desktop app can run a session in `<project>/.claude/worktrees/<name>`.

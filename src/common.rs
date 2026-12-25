@@ -202,6 +202,23 @@ pub fn inside(root: &Path, path: &str) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- local state
 
+fn answers_path() -> PathBuf {
+    home().join("answers.json")
+}
+
+/// Whether the AI here answers friends without asking, as set on the website. On unless turned off.
+pub fn answers() -> bool {
+    match std::fs::read(answers_path()) {
+        // A file that can't be understood counts as off: asking is the careful side.
+        Ok(raw) => serde_json::from_slice(&raw).unwrap_or(false),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+pub fn set_answers(on: bool) -> Result<()> {
+    write_private(&answers_path(), if on { b"true" } else { b"false" })
+}
+
 pub fn home() -> PathBuf {
     if let Some(p) = std::env::var_os("CROSSTALK_HOME") {
         return p.into();

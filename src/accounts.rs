@@ -269,6 +269,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     // A server that doesn't know its own address can't make links, and works without them.
     let link = people::referral_link(&hub, &db, &me.name, "", false).ok();
     let brought = people::brought(&db, &me.name)?;
+    let answers = people::answers(&db, &me.name)?;
     drop(db);
     let conns = hub.conns.lock().unwrap();
     let person = |name: &str| {
@@ -285,6 +286,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     }));
     computer["unread"] = json!(mine.map(|c| &c.unread));
     computer["limit"] = json!(mine.and_then(|c| c.limit));
+    computer["answers"] = json!(mine.and_then(|c| c.answers));
     let people: Vec<Value> = names.iter().map(|n| person(n)).collect();
     let rooms: Vec<Value> = joined_rooms
         .iter()
@@ -305,7 +307,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
         })
         .collect();
     Ok(Json(json!({ "name": me.name, "email": me.email, "owner": me.owner, "joined": joined,
-        "computer": computer, "people": people, "rooms": rooms, "blocked": blocked, "link": link, "brought": brought,
+        "computer": computer, "people": people, "rooms": rooms, "blocked": blocked, "link": link, "brought": brought, "answers": answers,
         "everyone": oversight.as_ref().map(|o| &o.0), "reports": oversight.as_ref().map(|o| &o.1) })))
 }
 

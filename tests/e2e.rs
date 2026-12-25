@@ -546,6 +546,27 @@ fn a_room_uses_the_chosen_session_and_level() {
     assert!(!bob.as_session("newest", "history", json!({ "with": "#den" })).contains("FOR-THE-ROOM"));
     assert!(bob.as_session("older", "history", json!({ "with": "ann" })).contains("FOR-THE-ROOM"));
 
+    // Answering on its own is the default. Turning it off on the website makes Claude Code ask.
+    let verdict = |bob: &Friend, tool: &str| {
+        let input = json!({ "session_id": "fresh", "tool_name": format!("mcp__crosstalk__{tool}"), "tool_input": {} });
+        let out = bob.hook("guard", input).wait_with_output().unwrap().stdout;
+        serde_json::from_slice::<Value>(&out).map(|v| v["hookSpecificOutput"]["permissionDecision"].clone()).unwrap_or_default()
+    };
+    let set = |on: bool| {
+        site(&hub, "bob", "/api/me/settings", Some(json!({ "answers": on })));
+        let start = Instant::now();
+        while site(&hub, "bob", "/api/me", None)["computer"]["answers"] != on {
+            assert!(start.elapsed() < Duration::from_secs(10), "the computer never applied answers={on}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(site(&hub, "bob", "/api/me", None)["answers"], true);
+    assert_eq!((verdict(&bob, "send"), verdict(&bob, "send_file"), verdict(&bob, "invite")), (json!("allow"), Value::Null, Value::Null));
+    set(false);
+    assert_eq!((verdict(&bob, "send"), verdict(&bob, "send_file"), verdict(&bob, "inbox")), (json!("ask"), json!("ask"), Value::Null));
+    set(true);
+    assert_eq!(verdict(&bob, "send"), "allow");
+
     let may = |bob: &Friend, tool: &str| {
         let input = json!({ "session_id": "older", "tool_name": tool, "tool_input": { "file_path": "a.txt" } });
         let out = bob.hook("guard", input).wait_with_output().unwrap();

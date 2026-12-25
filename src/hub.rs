@@ -50,6 +50,8 @@ struct Conn {
     unread: HashMap<String, u32>,
     /// None until a bridge new enough to apply room choices reports in.
     limit: Option<Safeguard>,
+    /// The setting their computer applies. None from a bridge too old to have it.
+    answers: Option<bool>,
     acks: HashMap<i64, oneshot::Sender<()>>,
 }
 
@@ -544,7 +546,7 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
     hub.conns
         .lock()
         .unwrap()
-        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, acks: HashMap::new() });
+        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, answers: None, acks: HashMap::new() });
     let mut tick = tokio::time::interval(Duration::from_secs(20));
     let mut heard = Instant::now();
     loop {
@@ -574,6 +576,7 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
                 }
                 if let Ok(u) = serde_json::from_value(v["unread"].clone()) { c.unread = u; }
                 if let Ok(l) = serde_json::from_value(v["limit"].clone()) { c.limit = Some(l); }
+                if let Some(a) = v["answers"].as_bool() { c.answers = Some(a); }
             }
         }
     }

@@ -11,8 +11,17 @@ prompts, start that message with `crosstalk ok`, because scheduled prompts look 
 | `edit` | also edit files in the project, except AI instruction files such as `CLAUDE.md` |
 | `full` | do anything, including commands (your client's permission prompts still apply) |
 
-Your AI answers messages on its own at every level, and brings you decisions and results. To check each message
-first, tell the chat "show me Crosstalk messages before you send them". That is a request to your AI, not a lock.
+## Answering messages
+
+Your AI answers messages on its own at every level, without a permission prompt, and brings you decisions and
+results. To approve each message instead, sign in at the website, open **Settings** and turn off **Let my AI answer
+messages**. It applies to all your chats straight away, or when your computer next connects. Only you can change
+it there; your AI can't.
+
+With it off, Claude Code asks you before each message or file is sent. Other AI tools are told to ask you, but
+Crosstalk can't make them. Any deny or ask rules in your own Claude Code settings still come first.
+
+## Files and rooms
 
 Files that look like secrets are never sent as files. The list is a best effort, not a guarantee.
 

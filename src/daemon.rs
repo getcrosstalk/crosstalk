@@ -258,6 +258,10 @@ async fn connect(b: &App) -> Result<()> {
                 match frame? {
                     Message::Text(text) => {
                         let v: Value = serde_json::from_str(&text)?;
+                        // Before the rooms, whose report tells the hub it was applied.
+                        if let Some(on) = v["answers"].as_bool() {
+                            set_answers(on)?;
+                        }
                         if let Ok(seats) = serde_json::from_value::<HashMap<String, Seat>>(v["rooms"].clone()) {
                             write_private(&seats_path(), &serde_json::to_vec(&seats)?)?;
                             let mut i = b.inbox.lock().unwrap();
@@ -371,6 +375,7 @@ fn report(b: &Bridge, i: &mut Inbox) {
         "sessions": list,
         // Read afresh, because `crosstalk safeguard` changes it while this runs.
         "limit": Config::load().map(|c| c.safeguard).unwrap_or_default(),
+        "answers": answers(),
     })
     .to_string();
     if state == i.reported {

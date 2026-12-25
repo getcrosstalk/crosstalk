@@ -97,7 +97,7 @@ pub fn project(dir: &Path, remove: bool) -> Result<()> {
     let permissions = object(&mut settings, "permissions")?;
     let allow = permissions.entry("allow").or_insert_with(|| json!([])).as_array_mut().context("permissions.allow is not a list")?;
     // Messaging runs without prompts so replies are automatic. File tools still ask.
-    let quiet = ["who", "send", "inbox", "wait", "history"].map(|t| format!("mcp__crosstalk__{t}"));
+    let quiet = crate::hook::MESSAGING.map(|t| format!("mcp__crosstalk__{t}"));
     allow.retain(|v| !v.as_str().is_some_and(|s| quiet.iter().any(|q| q == s)));
     if !remove {
         allow.extend(quiet.iter().map(|q| json!(q)));

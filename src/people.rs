@@ -36,6 +36,7 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
              made INTEGER NOT NULL, UNIQUE(who,room));
          CREATE TABLE IF NOT EXISTS referred(name TEXT PRIMARY KEY, inviter TEXT NOT NULL, ts INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS barred(sub TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, answers INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, who TEXT NOT NULL,
              whom TEXT NOT NULL, reason TEXT NOT NULL);",
     )
@@ -101,6 +102,7 @@ pub fn forget(db: &Connection, name: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM blocks WHERE who=?1 OR whom=?1", [name])?;
     db.execute("DELETE FROM invites WHERE inviter=?1", [name])?;
     db.execute("DELETE FROM referrals WHERE who=?1", [name])?;
+    db.execute("DELETE FROM settings WHERE name=?1", [name])?;
     db.execute("DELETE FROM referred WHERE name=?1 OR inviter=?1", [name])?;
     Ok(())
 }
@@ -120,6 +122,32 @@ pub fn welcome(db: &Connection, name: &str, inviter: &str, room: &str) -> Result
         let _ = rooms::join_room(db, room, name, inviter);
     }
     Ok(())
+}
+
+/// Whether this person's AI answers messages without asking them. It does unless they turned that off.
+pub fn answers(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    let kept = db.query_row("SELECT answers FROM settings WHERE name=?1", [name], |r| r.get(0)).optional()?;
+    Ok(kept.unwrap_or(true))
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    answers: bool,
+}
+
+/// From the website only, so an AI can't turn off its own user's approval.
+async fn settings(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Settings>) -> Result<Json<Value>, Fail> {
+    let me = caller(&hub, &headers)?;
+    if !me.website {
+        return Err(fail(StatusCode::FORBIDDEN, "settings change on the website only"));
+    }
+    let db = hub.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO settings(name,answers) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET answers=excluded.answers",
+        params![me.name, q.answers],
+    )?;
+    rooms::push(&hub, &db, &[me.name])?;
+    Ok(Json(json!({})))
 }
 
 /// The person behind a request, from their computer or the website.
@@ -420,6 +448,7 @@ async fn settle(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Settle
 
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/api/me/settings", post(settings))
         .route("/api/people/add", post(invite))
         .route("/api/people/look", post(look))
         .route("/api/people/accept", post(accept))

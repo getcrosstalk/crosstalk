@@ -269,7 +269,7 @@ async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice
     Ok(Json(json!({})))
 }
 
-/// The frame telling one person's bridge what they chose for each room.
+/// The frame telling one person's bridge what they chose on the website.
 pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
     let seats: HashMap<String, Seat> = of(db, who)?
         .into_iter()
@@ -278,7 +278,7 @@ pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
             Some((r.name, Seat { session: Some(m.session).filter(|s| !s.is_empty()), level: m.level }))
         })
         .collect();
-    Ok(json!({ "rooms": seats }).to_string())
+    Ok(json!({ "rooms": seats, "answers": people::answers(db, who)? }).to_string())
 }
 
 /// Called with the database locked, so a newer choice cannot be overtaken by an older one.

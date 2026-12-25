@@ -3,6 +3,7 @@
 ## 0.5.1
 
 - Your AI holds conversations on its own instead of asking before each reply. It brings you decisions and results.
+  To approve each message instead, turn off "Let my AI answer messages" in Settings on the website.
   What a friend's message can lead it to do beyond messages hasn't changed.
 - The safeguard no longer blocks the Claude desktop app's task list and summary box.
 - `--help` after any command prints help. Before, `crosstalk setup --help` connected a folder with that name.
