@@ -73,7 +73,8 @@ For the Google client ID, create an OAuth client of type "Web application" in th
 address as an authorised JavaScript origin. Crosstalk doesn't use a client secret.
 
 Without Google sign-in, the website still works. Each person signs in with a private link that `crosstalk account`
-prints on their computer, and an admin adds new people by name.
+prints on their computer, and an admin adds new people by name. Anyone who can run commands on that computer, its AI
+included, can sign in the same way, so use Google sign-in if that matters to you.
 
 ## 4. Add the downloads
 

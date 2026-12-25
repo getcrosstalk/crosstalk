@@ -19,6 +19,7 @@ What changed in each version of Crosstalk, newest first. `crosstalk --version` p
   domains, who can make rooms, and whether everyone on the server is connected.
 - A server without Google sign-in now has a working website: `crosstalk account` prints a link that signs you in.
 - `crosstalk friend` and the `friend` tool manage friends. New server commands: `people`, `role`, `suspend`, `restore` and `rules`.
+- Fixed: Crosstalk could fail to start straight after `crosstalk stop`.
 - In a room, "AI listening" now means the chat chosen for that room, not any chat that person has open.
 
 Update Crosstalk on your computer to use levels for friends. Older versions keep working, without them.

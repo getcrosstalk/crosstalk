@@ -217,13 +217,11 @@ pub fn people(db: &Connection) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn owners(db: &Connection) -> rusqlite::Result<i64> {
-    db.query_row("SELECT COUNT(*) FROM standing WHERE role='owner'", [], |r| r.get(0))
-}
-
 /// The only owner has to hand over before going, or nobody could run the server from the website.
 pub fn is_last_owner(db: &Connection, name: &str) -> Result<bool> {
-    Ok(of(db, name)?.0 == Role::Owner && owners(db)? == 1)
+    let others: i64 =
+        db.query_row("SELECT COUNT(*) FROM standing WHERE role='owner' AND state='ok' AND name<>?1", [name], |r| r.get(0))?;
+    Ok(of(db, name)?.0 == Role::Owner && others == 0)
 }
 
 /// The signed-in person, if their role is at least this.

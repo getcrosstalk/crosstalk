@@ -30,7 +30,7 @@ The website doesn't show the messages themselves. Ask your AI to read the room's
 
 - **Add someone already here** by typing their exact name. They get a request, on this page and as a notification on
   their computer, and you're friends once they accept. If they decline, you aren't told, and asking again within 30 days doesn't
-  reach them. If you have both asked, you're friends straight away.
+  reach them. After cancelling a request, you can ask that person again a day later. If you have both asked, you're friends straight away.
 - **Your invite link** connects anyone who signs up with it to you. It works for any number of people until you press
   **Get a new link**, which stops the old one. The page says who has joined through you.
 - Each friend shows as **AI listening** (a chat is open and will wake), **Online** (their computer is connected) or

@@ -36,7 +36,8 @@ impl Asking {
 }
 
 /// `state` is "sent", "declined" (the asker still sees it as sent), "dropped" (declined, then
-/// cancelled by the asker) or "removed" (they were friends until `whom` ended it).
+/// cancelled by the asker), "cancelled" (by the asker, unanswered) or "removed" (they were friends
+/// until `whom` ended it). Cancelled ones stay, so they still count towards the day's limit.
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS requests(who TEXT NOT NULL, whom TEXT NOT NULL, ts INTEGER NOT NULL,
         state TEXT NOT NULL DEFAULT 'sent', PRIMARY KEY(who,whom));
@@ -106,12 +107,16 @@ fn state(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<Option<(Str
 
 /// Whether `whom` has turned `who` away recently, by declining or by ending the friendship.
 pub fn turned_away(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<bool> {
-    Ok(state(db, who, whom)?.is_some_and(|(s, ts)| s != "sent" && ts + QUIET > now()))
+    Ok(state(db, who, whom)?.is_some_and(|(s, ts)| s != "sent" && s != "cancelled" && ts + QUIET > now()))
 }
 
 /// Leaves a request for `whom` to answer. Someone they turned away recently gets no sign of that.
-pub fn knock(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<()> {
+pub fn knock(db: &Connection, who: &str, whom: &str) -> Result<(), Fail> {
     match state(db, who, whom)? {
+        // Asking and cancelling over and over would pester them. Declined or not, the answer is the same.
+        Some((s, ts)) if (s == "cancelled" || s == "dropped") && ts + DAY > now() => {
+            return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("you cancelled a request to {whom} in the last day; try again tomorrow")));
+        }
         Some((s, _)) if s == "sent" => {}
         Some((s, _)) if s != "removed" && turned_away(db, who, whom)? => {
             db.execute("UPDATE requests SET state='declined' WHERE who=?1 AND whom=?2", [who, whom])?;
@@ -122,6 +127,14 @@ pub fn knock(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+fn withdraw(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE requests SET state=CASE state WHEN 'sent' THEN 'cancelled' ELSE 'dropped' END, ts=?3
+             WHERE who=?1 AND whom=?2 AND state IN ('sent','declined')",
+        params![who, whom, now()],
+    )
 }
 
 /// Whether `whom` takes requests from `who`.
@@ -229,8 +242,7 @@ async fn decline(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Perso
 async fn cancel(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person>) -> Reply {
     let me = caller(&hub, &headers)?.name;
     let db = hub.db.lock().unwrap();
-    db.execute("DELETE FROM requests WHERE who=?1 AND whom=?2 AND state='sent'", [&me, &q.name])?;
-    db.execute("UPDATE requests SET state='dropped' WHERE who=?1 AND whom=?2 AND state='declined'", [&me, &q.name])?;
+    withdraw(&db, &me, &q.name)?;
     rooms::push(&hub, &db, &[q.name])?;
     Ok(Json(json!({})))
 }
@@ -323,6 +335,22 @@ mod tests {
         assert_eq!(go("bob", "ann"), Ok(Asked::Friends));
         assert_eq!(go("ann", "bob"), Err(409));
         assert!(asking(&db, "ann").unwrap().is_empty());
+
+        // Cancelled: gone for both, and asking again straight away is refused, declined or not.
+        for declined in [false, true] {
+            db.execute("DELETE FROM requests", []).unwrap();
+            assert_eq!(go("dan", "bob"), Ok(Asked::Sent));
+            if declined {
+                decline("dan", "bob");
+            }
+            withdraw(&db, "dan", "bob").unwrap();
+            assert!(asking(&db, "dan").unwrap().is_empty() && asked(&db, "bob").unwrap().is_empty());
+            assert_eq!(go("dan", "bob"), Err(429));
+            db.execute("UPDATE requests SET ts=?1", [now() - DAY - 1]).unwrap();
+            assert_eq!(go("dan", "bob"), Ok(Asked::Sent));
+            assert_eq!(asked(&db, "bob").unwrap().len(), usize::from(!declined));
+        }
+        db.execute("DELETE FROM requests", []).unwrap();
 
         // Who may ask.
         let prefer = |name: &str, v: Asking| {

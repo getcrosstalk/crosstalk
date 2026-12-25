@@ -176,8 +176,14 @@ pub async fn run() -> Result<()> {
         .truncate(false)
         .write(true)
         .open(home().join("daemon.lock"))?;
-    if lock.try_lock().is_err() {
-        return Ok(());
+    // One that was just told to stop holds it a moment longer.
+    let mut tries = 0;
+    while lock.try_lock().is_err() {
+        tries += 1;
+        if tries > 30 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     let mut inbox = Inbox::default();

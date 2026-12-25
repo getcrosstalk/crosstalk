@@ -802,6 +802,11 @@ fn a_server_without_google_signs_people_in_from_their_computer() {
         let text = ok(out.unwrap());
         text.split("ct_session=").nth(1).map(|t| t.split(';').next().unwrap().to_string())
     };
+    // Stopping and starting again at once works: the new bridge waits for the old one to go.
+    for _ in 0..2 {
+        ok(command(&home).arg("stop").output().unwrap());
+        ok(command(&home).arg("status").output().unwrap());
+    }
     let first = link();
     let session = enter(&first).expect("signed in");
     let me = site(&hub, &session, "/api/me", None);
