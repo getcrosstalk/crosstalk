@@ -30,8 +30,13 @@ struct Hub {
 
 impl Hub {
     fn start(root: &Path) -> Hub {
+        Hub::with_google(root, "test-client")
+    }
+
+    fn with_google(root: &Path, client_id: &str) -> Hub {
         let data = root.join("hub");
         let mut child = command(root)
+            .env("CROSSTALK_GOOGLE_CLIENT_ID", client_id)
             .env("CROSSTALK_PUBLIC_URL", "https://example.test")
             .args(["hub", "serve", "--listen", "127.0.0.1:0", "--data"])
             .arg(&data)
@@ -86,7 +91,7 @@ impl Friend {
         let mut f = Friend { home, project, mcp, input, output, next: 0 };
         let init = f.rpc("initialize", json!({ "protocolVersion": "2025-06-18" }));
         assert_eq!(init["result"]["serverInfo"]["name"], "crosstalk");
-        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 11);
         f
     }
 
@@ -382,7 +387,7 @@ fn an_ai_runs_rooms_invites_and_blocks() {
     let seat: String = db.query_row("SELECT session FROM members WHERE room='den' AND name='bob'", [], |r| r.get(0)).unwrap();
     assert_eq!(as_bob("/api/rooms/choose", json!({ "room": "den", "session": seat, "level": "full" })), json!({}));
     assert_eq!(level(), "chat");
-    assert!(as_bob("/api/people/remove", json!({ "name": "ann" }))["error"].is_string());
+    assert!(as_bob("/api/server/remove", json!({ "name": "ann" }))["error"].is_string());
 
     // Bob's AI gets a link to the room. It is for signing up, so a computer can't join with it.
     let code = |link: &str| link.trim().rsplit('#').next().unwrap().to_string();
@@ -590,6 +595,233 @@ fn a_room_uses_the_chosen_session_and_level() {
     ann.stop();
     bob.stop();
     let _ = newest.wait_with_output();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A computer's request to the hub, as that person's AI would send it.
+fn computer(hub: &Hub, home: &Path, path: &str, body: Value) -> Value {
+    let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+    let out = Command::new("curl")
+        .args(["-s", "-H", &format!("authorization: Bearer {}", config["token"].as_str().unwrap()), "-H", "content-type: application/json"])
+        .args(["-d", &body.to_string(), &format!("{}{path}", hub.url)])
+        .output();
+    serde_json::from_str(&ok(out.unwrap())).unwrap()
+}
+
+#[test]
+fn requests_make_friends_and_each_friend_has_a_level() {
+    let root = std::env::temp_dir().join(format!("crosstalk-friends-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    std::fs::write(bob.project.join("a.txt"), "x").unwrap();
+    ok(command(&bob.home).args(["safeguard", "full"]).output().unwrap());
+    sign_in(&hub, "ann");
+    sign_in(&hub, "bob");
+    ann.until("online", "bob", true);
+    bob.until("online", "ann", true);
+    let bobs = |path: &str, body: Value| site(&hub, "bob", path, Some(body));
+
+    // Bob reads a message, and what his AI may then do depends on who sent it.
+    let edits = |ann: &mut Friend, bob: &mut Friend, session: &str| {
+        ann.must("send", json!({ "to": "bob", "text": "hello" }));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bob.as_session(session, "inbox", json!({})).contains("hello"));
+        let input = json!({ "session_id": session, "tool_name": "Edit", "tool_input": { "file_path": "a.txt" } });
+        let out = bob.hook("guard", input).wait_with_output().unwrap();
+        !String::from_utf8_lossy(&out.stdout).contains("\"deny\"")
+    };
+    assert!(edits(&mut ann, &mut bob, "t1"), "a friend has no limit beyond the computer's");
+    assert_eq!(bobs("/api/friends/level", json!({ "name": "ann", "level": "read" })), json!({}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!edits(&mut ann, &mut bob, "t2"), "the level for this friend applies");
+    // An AI can't raise it.
+    assert!(computer(&hub, &bob.home, "/api/friends/level", json!({ "name": "ann", "level": "full" }))["error"].is_string());
+    let me = site(&hub, "bob", "/api/me", None);
+    assert_eq!((&me["people"][0]["level"], &me["computer"]["per_friend"]), (&json!("read"), &json!(true)));
+
+    // Ending it cuts them off, and an old link leads only to a request.
+    let link = computer(&hub, &bob.home, "/api/people/add", json!({}))["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+    assert!(bob.must("friend", json!({ "action": "remove", "name": "ann" })).contains("no longer"));
+    assert!(ann.tool("send", json!({ "to": "bob", "text": "x" })).1);
+    let used = site(&hub, "ann", "/api/people/accept", Some(json!({ "code": link })));
+    assert_eq!(used["waiting"], true, "{used}");
+    assert!(ann.tool("send", json!({ "to": "bob", "text": "x" })).1);
+    // Bob's AI hears who is asking.
+    let start = Instant::now();
+    while !bob.must("who", json!({})).contains("friend_requests\":[\"ann\"]") {
+        assert!(start.elapsed() < Duration::from_secs(5), "no request arrived");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bobs("/api/friends/decline", json!({ "name": "ann" }));
+    assert!(ann.must("friend", json!({ "action": "add", "name": "bob" })).contains("once they accept"), "ann can't tell");
+    assert_eq!(site(&hub, "bob", "/api/me", None)["requests"], json!([]));
+    // In one room they can reach each other, but ann's direct messages lead to replies only.
+    bob.must("room", json!({ "action": "create", "room": "den", "here": false }));
+    assert!(bob.tool("room", json!({ "action": "add", "room": "den", "people": ["ann"] })).1, "only friends can be added");
+    // Bob asks, and ann accepts on the command line.
+    let asked = bob.must("friend", json!({ "action": "add", "name": "ann" }));
+    assert!(asked.contains("now friends"), "ann had asked: {asked}");
+    bob.must("room", json!({ "action": "add", "room": "den", "people": ["ann"] }));
+    bobs("/api/friends/remove", json!({ "name": "ann" }));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!edits(&mut ann, &mut bob, "t3"), "someone who only shares a room can chat");
+    assert!(!ann.tool("friend", json!({ "action": "add", "name": "bob" })).1);
+    let listed = ok(command(&bob.home).args(["friend"]).output().unwrap());
+    assert!(listed.contains("\"requests\"") && listed.contains("ann"), "{listed}");
+    assert!(ok(command(&bob.home).args(["friend", "accept", "ann"]).output().unwrap()).contains("now friends"));
+    // Names that aren't there, are blocked or don't take requests all look the same.
+    bobs("/api/me/settings", json!({ "requests": "nobody" }));
+    ok(command(&bob.home).args(["block", "ann"]).output().unwrap());
+    let (blocked, _) = ann.tool("friend", json!({ "action": "add", "name": "bob" }));
+    let (nobody, _) = ann.tool("friend", json!({ "action": "add", "name": "zed" }));
+    assert_eq!(blocked, nobody);
+
+    ann.stop();
+    bob.stop();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn admins_run_the_server_and_people_run_their_accounts() {
+    let root = std::env::temp_dir().join(format!("crosstalk-server-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    let cat = Friend::join(&root, &hub, "cat");
+    for name in ["ann", "bob", "cat"] {
+        sign_in(&hub, name);
+    }
+    ann.until("online", "bob", true);
+    bob.until("online", "ann", true);
+    let on = |who: &str, path: &str, body: Value| site(&hub, who, &format!("/api/server{path}"), Some(body));
+    let refused = |v: Value| v["error"].is_string();
+    assert!(refused(site(&hub, "ann", "/api/server", None)), "nobody runs the server yet");
+    assert!(command(&root).args(["hub", "role", "nobody", "admin", "--data"]).arg(&hub.data).output().unwrap().status.code() != Some(0));
+    hub.admin(&root, &["role", "ann", "owner"]);
+    assert_eq!(on("ann", "/role", json!({ "name": "cat", "role": "admin" })), json!({}));
+
+    // Admins act on members. Only the owner acts on admins, and nobody on the owner.
+    assert!(refused(on("bob", "/state", json!({ "name": "cat", "state": "suspended" }))));
+    assert!(refused(on("cat", "/state", json!({ "name": "ann", "state": "suspended" }))));
+    assert!(refused(on("cat", "/remove", json!({ "name": "ann" }))));
+    assert!(refused(on("cat", "/role", json!({ "name": "cat", "role": "owner" }))));
+    assert!(refused(on("cat", "/rules", json!({ "joining": "open" }))));
+    assert!(refused(on("ann", "/role", json!({ "name": "ann", "role": "member" }))), "the last owner stays");
+    // A computer's key never carries the role.
+    assert!(refused(computer(&hub, &ann.home, "/api/server/state", json!({ "name": "bob", "state": "suspended" }))));
+
+    // Suspending shuts someone out at once and keeps what they have.
+    ann.must("send", json!({ "to": "bob", "text": "KEPT" }));
+    let earlier = site(&hub, "bob", "/api/me/connect", Some(json!({})))["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+    assert_eq!(on("cat", "/state", json!({ "name": "bob", "state": "suspended" })), json!({}));
+    let (text, err) = bob.tool("who", json!({}));
+    assert!(err && text.contains("suspended"), "{text}");
+    assert!(ann.tool("send", json!({ "to": "bob", "text": "x" })).1);
+    let me = site(&hub, "bob", "/api/me", None);
+    assert_eq!((&me["state"], &me["people"]), (&json!("suspended"), &Value::Null));
+    assert!(refused(site(&hub, "bob", "/api/me/connect", Some(json!({})))));
+    let again = command(&root.join("again")).args(["join", &format!("{}/join#{earlier}", hub.url)]).output().unwrap();
+    assert!(String::from_utf8_lossy(&again.stderr).contains("suspended"), "a setup link made earlier is no way round it");
+    assert_eq!(on("cat", "/state", json!({ "name": "bob", "state": "ok" })), json!({}));
+    assert!(bob.must("history", json!({})).contains("KEPT"));
+
+    // Rules.
+    assert_eq!(on("ann", "/rules", json!({ "joining": "admins", "rooms": "admin" })), json!({}));
+    assert!(bob.tool("invite", json!({})).1);
+    assert!(bob.tool("room", json!({ "action": "create", "room": "den" })).1);
+    assert_eq!(site(&hub, "bob", "/api/me", None)["link"], Value::Null);
+    assert!(refused(on("ann", "/rules", json!({ "joining": "open", "domains": ["nodot"] }))));
+    assert!(hub.admin(&root, &["rules", "joining", "open"]).contains("joining   open"));
+    // A team, where everyone is connected.
+    bob.until("online", "cat", true);
+    bob.must("friend", json!({ "action": "remove", "name": "cat" }));
+    assert!(bob.tool("send", json!({ "to": "cat", "text": "x" })).1);
+    hub.admin(&root, &["rules", "everyone", "on"]);
+    bob.must("send", json!({ "to": "cat", "text": "x" }));
+
+    // An admin's one-time invite.
+    let link = on("cat", "/invite", json!({ "name": "dan" }))["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+    assert!(refused(on("cat", "/invite", json!({ "name": "bob" }))));
+    let dan = root.join("dan-home");
+    ok(command(&dan).args(["join", &format!("{}/join#{link}", hub.url)]).output().unwrap());
+    let all = site(&hub, "cat", "/api/server", None);
+    assert!(all["people"].as_array().unwrap().iter().any(|p| p["name"] == "dan" && p["computer"] == true), "{all}");
+    assert!(all["log"].as_array().unwrap().iter().any(|l| l["who"] == "cat" && l["what"] == "suspended" && l["about"] == "bob"));
+    let people = hub.admin(&root, &["people"]);
+    assert!(people.contains("owner") && people.contains("dan"), "{people}");
+    assert_eq!(on("cat", "/remove", json!({ "name": "dan" })), json!({}));
+
+    // Your own account.
+    let mine = site(&hub, "bob", "/api/me/export", None);
+    assert!(mine["messages"].as_array().unwrap().iter().any(|m| m["text"] == "KEPT"), "{mine}");
+    assert!(refused(site(&hub, "ann", "/api/me/delete", Some(json!({ "name": "ann" })))), "the last owner can't leave");
+    assert_eq!(site(&hub, "bob", "/api/me/disconnect", Some(json!({}))), json!({}));
+    assert!(bob.tool("who", json!({})).1);
+    std::fs::write(ann.project.join("plan.txt"), "x").unwrap();
+    assert!(refused(site(&hub, "bob", "/api/me/delete", Some(json!({ "name": "bobby" })))));
+    assert_eq!(site(&hub, "bob", "/api/me/delete", Some(json!({ "name": "bob" }))), json!({}));
+    assert!(refused(site(&hub, "bob", "/api/me", None)));
+    let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
+    for (table, column) in [("messages", "sender"), ("messages", "recipient"), ("contacts", "a"), ("accounts", "name"), ("users", "name"), ("members", "name"), ("requests", "who"), ("settings", "name")] {
+        let left: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {column}='bob'"), [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "{table}.{column}");
+    }
+    // Nobody can become bob afterwards.
+    assert!(refused(on("cat", "/invite", json!({ "name": "bob" }))));
+    // Signing out everywhere ends the session.
+    assert_eq!(site(&hub, "cat", "/api/me/sign-out-everywhere", Some(json!({}))), json!({}));
+    assert!(refused(site(&hub, "cat", "/api/me", None)));
+
+    for home in [&ann.home, &bob.home, &cat.home, &dan] {
+        let _ = command(home).arg("stop").output();
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn a_server_without_google_signs_people_in_from_their_computer() {
+    let root = std::env::temp_dir().join(format!("crosstalk-local-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::with_google(&root, "");
+    let mut ann = Friend::join(&root, &hub, "ann");
+    ann.must("who", json!({}));
+    hub.admin(&root, &["role", "ann", "owner"]);
+    let home = ann.home.clone();
+    let link = || {
+        let out = ok(command(&home).arg("account").output().unwrap());
+        assert!(out.contains("sign in") && !out.contains("Google"), "{out}");
+        out.trim().rsplit('#').next().unwrap().to_string()
+    };
+    let enter = |code: &str| {
+        let out = Command::new("curl")
+            .args(["-si", "-H", "content-type: application/json", "-d", &json!({ "code": code }).to_string(), &format!("{}/api/auth/link", hub.url)])
+            .output();
+        let text = ok(out.unwrap());
+        text.split("ct_session=").nth(1).map(|t| t.split(';').next().unwrap().to_string())
+    };
+    let first = link();
+    let session = enter(&first).expect("signed in");
+    let me = site(&hub, &session, "/api/me", None);
+    assert_eq!((&me["name"], &me["role"], &me["link"]), (&json!("ann"), &json!("owner"), &Value::Null));
+    assert_eq!(enter(&first), None, "a link works once");
+    let again = enter(&link()).expect("signed in again");
+    assert_eq!(site(&hub, &again, "/api/me", None)["name"], "ann");
+    // Its owner can add people from the website.
+    assert!(site(&hub, &again, "/api/server/invite", Some(json!({ "name": "bob" })))["link"].is_string());
+    assert!(ann.tool("invite", json!({})).0.contains("friend request"));
+
+    // With Google on, such a link no longer signs anyone in by itself.
+    let kept = link();
+    drop(hub);
+    let hub = Hub::with_google(&root, "test-client");
+    let out = Command::new("curl")
+        .args(["-s", "-H", "content-type: application/json", "-d", &json!({ "code": kept }).to_string(), &format!("{}/api/auth/link", hub.url)])
+        .output();
+    assert!(ok(out.unwrap()).contains("Google"));
+    ann.stop();
     std::fs::remove_dir_all(root).ok();
 }
 

@@ -144,6 +144,9 @@ async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
     }
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction()?;
+    if standing::of(&tx, &me.name)?.0 < standing::rules(&tx)?.rooms {
+        return Err(fail(StatusCode::FORBIDDEN, "on this server only admins make rooms; ask one to make it and add you"));
+    }
     let owned: i64 = tx.query_row("SELECT COUNT(*) FROM rooms WHERE owner=?1", [&me.name], |r| r.get(0))?;
     if owned >= ROOMS_PER_OWNER {
         return Err(refuse("you have 20 rooms already; close one first"));
@@ -273,7 +276,7 @@ async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice
 }
 
 /// The frame telling one person's bridge what they chose on the website.
-pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
+pub fn seats(db: &Connection, who: &str) -> Result<String> {
     let seats: HashMap<String, Seat> = of(db, who)?
         .into_iter()
         .filter_map(|r| {
@@ -281,11 +284,14 @@ pub fn seats(db: &Connection, who: &str) -> rusqlite::Result<String> {
             Some((r.name, Seat { session: Some(m.session).filter(|s| !s.is_empty()), level: m.level }))
         })
         .collect();
-    Ok(json!({ "rooms": seats, "answers": people::answers(db, who)? }).to_string())
+    let asked: Vec<Value> = friends::asked(db, who)?.into_iter().map(|r| r["name"].clone()).collect();
+    Ok(json!({ "rooms": seats, "answers": people::preferences(db, who)?.answers,
+        "friends": friends::levels(db, who)?, "requests": asked })
+    .to_string())
 }
 
 /// Called with the database locked, so a newer choice cannot be overtaken by an older one.
-pub fn push(hub: &Hub, db: &Connection, names: &[String]) -> rusqlite::Result<()> {
+pub fn push(hub: &Hub, db: &Connection, names: &[String]) -> Result<()> {
     for name in names {
         let frame = seats(db, name)?;
         if let Some(c) = hub.conns.lock().unwrap().get(name) {
@@ -293,6 +299,18 @@ pub fn push(hub: &Hub, db: &Connection, names: &[String]) -> rusqlite::Result<()
         }
     }
     Ok(())
+}
+
+/// Tells someone, and everyone who can reach them, that something about them changed.
+pub fn push_around(hub: &Hub, db: &Connection, name: &str) -> Result<()> {
+    let mut names = people::visible(db, name)?;
+    names.push(name.into());
+    push(hub, db, &names)
+}
+
+pub fn push_all(hub: &Hub, db: &Connection) -> Result<()> {
+    let names: Vec<String> = hub.conns.lock().unwrap().keys().cloned().collect();
+    push(hub, db, &names)
 }
 
 pub fn routes() -> Router<App> {

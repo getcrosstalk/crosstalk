@@ -32,12 +32,16 @@ const FILE_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "friends.rs"]
+mod friends;
 #[path = "people.rs"]
 mod people;
 #[path = "rooms.rs"]
 mod rooms;
 #[path = "site.rs"]
 mod site;
+#[path = "standing.rs"]
+mod standing;
 
 const SENDS_PER_MINUTE: usize = 60;
 const SENDER_FILE_QUOTA: u64 = 300 * 1024 * 1024;
@@ -55,6 +59,8 @@ struct Conn {
     limit: Option<Safeguard>,
     /// The setting their computer applies. None from a bridge too old to have it.
     answers: Option<bool>,
+    /// Whether their computer applies a level per friend. False from a bridge too old to.
+    per_friend: bool,
     acks: HashMap<i64, oneshot::Sender<()>>,
 }
 
@@ -107,6 +113,8 @@ pub fn open_db(data: &Path) -> Result<Connection> {
     db.execute_batch(rooms::SCHEMA)?;
     rooms::upgrade(&db)?;
     people::upgrade(&db)?;
+    friends::upgrade(&db)?;
+    standing::upgrade(&db)?;
     Ok(db)
 }
 
@@ -131,12 +139,74 @@ pub fn invite(data: &Path, name: &str, public_url: &str) -> Result<String> {
 
 pub fn revoke(data: &Path, name: &str) -> Result<bool> {
     let db = open_db(data)?;
-    let a = db.execute("DELETE FROM users WHERE name=?1", [name])?;
-    let b = db.execute("DELETE FROM invites WHERE name=?1", [name])?;
-    let c = accounts::forget(&db, name)?;
-    rooms::forget(&db, name)?;
-    people::forget(&db, name)?;
-    Ok(a + b + c > 0)
+    let gone = standing::remove_everywhere(&db, name)? > 0;
+    if gone {
+        standing::log(&db, SERVER, "removed", name)?;
+    }
+    Ok(gone)
+}
+
+/// How changes made on the server's own command line appear in the log. Not a name anyone can have.
+const SERVER: &str = "(server)";
+
+/// One line for each person: name, role, state, email and whether they have joined.
+pub fn list(data: &Path) -> Result<String> {
+    let mut out = format!("{:<25}{:<8}{:<11}{:<11}{}\n", "NAME", "ROLE", "STATE", "COMPUTER", "EMAIL");
+    for p in standing::people(&open_db(data)?)? {
+        let word = |k: &str| p[k].as_str().unwrap_or("").to_string();
+        let state = if p["computer"] == false && p["account"] == false { "invited".into() } else { word("state") };
+        out += &format!("{:<25}{:<8}{:<11}{:<11}{}\n", word("name"), word("role"), state, if p["computer"] == true { "yes" } else { "no" }, word("email"));
+    }
+    Ok(out.trim_end().into())
+}
+
+fn on_command_line<T: serde::de::DeserializeOwned>(word: &str, choices: &str) -> Result<T> {
+    serde_json::from_value(json!(word)).with_context(|| format!("{word:?} is not one of: {choices}"))
+}
+
+pub fn role(data: &Path, name: &str, role: &str) -> Result<()> {
+    let db = open_db(data)?;
+    if !standing::exists(&db, name)? {
+        bail!("nobody here is called {name}; invite them first");
+    }
+    let role = on_command_line(role, "member, admin, owner")?;
+    standing::set_role(&db, name, role)?;
+    Ok(standing::log(&db, SERVER, &format!("made {}", json!(role).as_str().unwrap_or("")), name)?)
+}
+
+pub fn suspend(data: &Path, name: &str, on: bool) -> Result<()> {
+    let db = open_db(data)?;
+    if !standing::exists(&db, name)? {
+        bail!("nobody here is called {name}");
+    }
+    standing::set_state(&db, name, if on { standing::State::Suspended } else { standing::State::Ok })?;
+    Ok(standing::log(&db, SERVER, if on { "suspended" } else { "restored" }, name)?)
+}
+
+/// Shows the rules, after changing one if asked.
+pub fn rules(data: &Path, change: Option<(&str, &str)>) -> Result<String> {
+    let db = open_db(data)?;
+    let mut rules = standing::rules(&db)?;
+    if let Some((what, to)) = change {
+        match what {
+            "joining" => rules.joining = on_command_line(to, "open, approval, admins, closed")?,
+            "rooms" => rules.rooms = on_command_line(to, "member, admin, owner")?,
+            "domains" => rules.domains = if to == "any" { vec![] } else { to.split(',').map(str::to_string).collect() },
+            "everyone" => rules.everyone = match to { "on" => true, "off" => false, _ => bail!("everyone can be on or off") },
+            _ => bail!("the rules are joining, domains, rooms and everyone"),
+        }
+        standing::set_rules(&db, rules)?;
+        standing::log(&db, SERVER, "changed the rules", "")?;
+        rules = standing::rules(&db)?;
+    }
+    let word = |v: Value| v.as_str().unwrap_or("").to_string();
+    Ok(format!(
+        "joining   {}\ndomains   {}\nrooms     {}\neveryone  {}",
+        word(json!(rules.joining)),
+        if rules.domains.is_empty() { "any".into() } else { rules.domains.join(",") },
+        word(json!(rules.rooms)),
+        if rules.everyone { "on" } else { "off" }
+    ))
 }
 
 /// Lets a Google account sign in to the website as `name`.
@@ -185,6 +255,8 @@ fn router(data: &Path) -> Result<Router> {
         .merge(accounts::routes())
         .merge(people::routes())
         .merge(rooms::routes())
+        .merge(friends::routes())
+        .merge(standing::routes())
         .merge(site::routes())
         .with_state(hub))
 }
@@ -220,12 +292,13 @@ fn user_for(hub: &Hub, headers: &HeaderMap) -> Result<String, Fail> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "missing token"))?;
-    hub.db
-        .lock()
-        .unwrap()
+    let db = hub.db.lock().unwrap();
+    let name: String = db
         .query_row("SELECT name FROM users WHERE token=?1", [sha256_hex(token)], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "this token is not valid (revoked?)"))
+        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "this token is not valid (revoked?)"))?;
+    standing::good(standing::of(&db, &name)?.1)?;
+    Ok(name)
 }
 
 /// The landing page's paintings (Met Open Access, public domain), built into the program.
@@ -266,8 +339,8 @@ struct Join {
 }
 
 async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Value>, Fail> {
-    let mut db = hub.db.lock().unwrap();
-    let db = db.transaction()?;
+    let mut lock = hub.db.lock().unwrap();
+    let db = lock.transaction()?;
     if people::referral(&db, &req.code)?.is_some() {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -282,6 +355,7 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
         )
         .optional()?
         .ok_or_else(|| fail(StatusCode::FORBIDDEN, "this invite is used, expired or wrong"))?;
+    standing::good(standing::of(&db, &name)?.1)?;
     let token = random_hex(32);
     db.execute(
         "INSERT OR REPLACE INTO users(name,token,created) VALUES(?1,?2,?3)",
@@ -290,6 +364,8 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
     people::welcome(&db, &name, &inviter, &room)?;
     people::credit(&db, &name, &inviter)?;
     db.commit()?;
+    // Friends' computers learn that this person's messages are a friend's.
+    rooms::push_around(&hub, &lock, &name)?;
     Ok(Json(json!({ "name": name, "token": token })))
 }
 
@@ -309,10 +385,18 @@ async fn who(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Vec<Valu
         .collect();
     out.extend(joined.iter().map(|r| {
         let others = || r.members.iter().map(|m| &m.name).filter(|n| **n != me);
-        json!({ "name": format!("#{}", r.name), "online": others().any(online), "listening": others().any(listening),
-            "members": r.members.iter().map(|m| &m.name).collect::<Vec<_>>() })
+        json!({ "name": format!("#{}", r.name), "online": others().any(online),
+            "listening": r.members.iter().any(|m| m.name != me && conns.get(&m.name).is_some_and(|c| awake(c, &m.session))),
+            "members": r.members.iter().map(|m| &m.name).collect::<Vec<_>>(),
+            // Whose chat for this very room would wake, rather than any chat of theirs.
+            "awake": r.members.iter().filter(|m| conns.get(&m.name).is_some_and(|c| awake(c, &m.session))).map(|m| &m.name).collect::<Vec<_>>() })
     }));
     Ok(Json(out))
+}
+
+/// Whether this chat is open and will wake.
+fn awake(c: &Conn, session: &str) -> bool {
+    c.sessions.iter().any(|s| s.id == session && s.listening)
 }
 
 fn check_rate(hub: &Hub, who: &str) -> Result<(), Fail> {
@@ -470,19 +554,26 @@ async fn upload(
 async fn download(State(hub): State<App>, headers: HeaderMap, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
     let me = user_for(&hub, &headers)?;
     // The id is looked up first, so only ids the hub generated ever reach the filesystem.
-    let found: Option<(String, String)> = hub
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT id,name FROM files WHERE id=?1 AND ts>=?2 AND (sender=?3 OR recipient=?3
-                 OR (recipient='all' AND sender IN (SELECT b FROM contacts WHERE a=?3 UNION
-                     SELECT o.name FROM members o JOIN members m ON m.room=o.room WHERE m.name=?3))
-                 OR recipient IN (SELECT '#'||room FROM members WHERE name=?3))",
-            params![id, now().saturating_sub(FILE_TTL_SECS), me],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let found: Option<(String, String)> = {
+        let db = hub.db.lock().unwrap();
+        let row: Option<(String, String, String, String)> = db
+            .query_row(
+                "SELECT id,name,sender,recipient FROM files WHERE id=?1 AND ts>=?2",
+                params![id, now().saturating_sub(FILE_TTL_SECS)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((id, name, sender, to)) => {
+                let mine = sender == me
+                    || to == me
+                    || (to == "all" && people::visible(&db, &me)?.contains(&sender))
+                    || to.strip_prefix('#').map(|room| rooms::others(&db, room, &me)).transpose()?.flatten().is_some();
+                mine.then_some((id, name))
+            }
+            None => None,
+        }
+    };
     let (id, name) = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such file, or it has expired"))?;
     let data = tokio::fs::read(hub.files.join(id)).await?;
     Ok((
@@ -549,7 +640,7 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
     hub.conns
         .lock()
         .unwrap()
-        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, answers: None, acks: HashMap::new() });
+        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, answers: None, per_friend: false, acks: HashMap::new() });
     let mut tick = tokio::time::interval(Duration::from_secs(20));
     let mut heard = Instant::now();
     loop {
@@ -580,6 +671,7 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
                 if let Ok(u) = serde_json::from_value(v["unread"].clone()) { c.unread = u; }
                 if let Ok(l) = serde_json::from_value(v["limit"].clone()) { c.limit = Some(l); }
                 if let Some(a) = v["answers"].as_bool() { c.answers = Some(a); }
+                c.per_friend |= v["per_friend"] == true;
             }
         }
     }

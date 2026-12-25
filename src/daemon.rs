@@ -56,10 +56,20 @@ struct Inbox {
     sessions: Vec<Open>,
     /// Choices made on the website, by room name.
     seats: HashMap<String, Seat>,
+    friends: Friends,
     /// The last state sent to the hub.
     reported: String,
     wakes: VecDeque<Instant>,
     sends: VecDeque<Instant>,
+}
+
+/// What the hub says about people, kept for when it can't be reached.
+#[derive(Serialize, Deserialize, Default)]
+struct Friends {
+    /// What each friend's direct messages may lead to. None from a hub too old to say.
+    levels: Option<HashMap<String, Safeguard>>,
+    /// Who is asking to be a friend.
+    requests: Vec<String>,
 }
 
 struct Open {
@@ -109,13 +119,18 @@ fn may_send(b: &Bridge, session: &str, to: &str) -> Result<(), Fail> {
     Err(Fail(StatusCode::FORBIDDEN, why))
 }
 
-/// The strictest level among the rooms these messages came from. Direct
-/// messages add no limit beyond the computer's own.
-fn level_for<'a>(seats: &HashMap<String, Seat>, to: impl Iterator<Item = &'a str>) -> Safeguard {
-    to.filter_map(|t| t.strip_prefix('#'))
-        .map(|room| seats.get(room).map(|s| s.level).unwrap_or_default())
-        .min()
-        .unwrap_or(Safeguard::Full)
+/// The strictest level among these messages, given as sender and recipient. A
+/// room has one level. A direct message has its sender's, and someone who isn't
+/// a friend can only chat. The computer's own limit comes on top.
+fn level_for<'a>(me: &str, i: (&HashMap<String, Seat>, &Friends), msgs: impl Iterator<Item = (&'a str, &'a str)>) -> Safeguard {
+    let (seats, friends) = i;
+    msgs.map(|(from, to)| match (to.strip_prefix('#'), &friends.levels) {
+        (Some(room), _) => seats.get(room).map(|s| s.level).unwrap_or_default(),
+        (None, Some(levels)) if from != me => levels.get(from).copied().unwrap_or_default(),
+        (None, _) => Safeguard::Full,
+    })
+    .min()
+    .unwrap_or(Safeguard::Full)
 }
 
 struct Bridge {
@@ -144,6 +159,10 @@ fn seats_path() -> PathBuf {
     home().join("rooms.json")
 }
 
+fn friends_path() -> PathBuf {
+    home().join("friends.json")
+}
+
 fn inbox_path() -> PathBuf {
     home().join("inbox.json")
 }
@@ -167,6 +186,10 @@ pub async fn run() -> Result<()> {
     }
     if let Ok(raw) = std::fs::read(seats_path()) {
         inbox.seats = serde_json::from_slice(&raw).unwrap_or_default();
+    }
+    if let Ok(raw) = std::fs::read(friends_path()) {
+        // Damaged counts as knowing nobody, so everyone can only chat until the hub says more.
+        inbox.friends = serde_json::from_slice(&raw).unwrap_or(Friends { levels: Some(HashMap::new()), requests: vec![] });
     }
     let bridge = Arc::new(Bridge {
         fingerprint: fingerprint(&cfg),
@@ -267,7 +290,17 @@ async fn connect(b: &App) -> Result<()> {
                         }
                         if let Ok(seats) = serde_json::from_value::<HashMap<String, Seat>>(v["rooms"].clone()) {
                             write_private(&seats_path(), &serde_json::to_vec(&seats)?)?;
+                            // One unreadable level must not loosen the rest, so each stands alone.
+                            let levels = v["friends"].as_object().map(|f| {
+                                f.iter().map(|(n, l)| (n.clone(), serde_json::from_value(l.clone()).unwrap_or_default())).collect()
+                            });
+                            let requests: Vec<String> =
+                                v["requests"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|n| valid_name(n)).map(str::to_string).collect();
+                            let friends = Friends { levels, requests };
+                            write_private(&friends_path(), &serde_json::to_vec(&friends)?)?;
                             let mut i = b.inbox.lock().unwrap();
+                            let asking: Vec<String> = friends.requests.iter().filter(|n| !i.friends.requests.contains(n)).cloned().collect();
+                            i.friends = friends;
                             // Unread messages of a room this person has left.
                             i.items.retain(|x| x.msg.to.strip_prefix('#').is_none_or(|room| seats.contains_key(room)));
                             let new: Vec<String> = seats
@@ -282,6 +315,9 @@ async fn connect(b: &App) -> Result<()> {
                             b.changed.send_modify(|v| *v += 1);
                             for room in new {
                                 notify(&format!("You are in the room {room}. Ask your AI to use it."));
+                            }
+                            for name in asking {
+                                notify(&format!("{name} wants to be friends on Crosstalk. Answer on the website, or tell your AI."));
                             }
                         }
                         if let Ok(msg) = serde_json::from_value::<Msg>(v["msg"].clone()) {
@@ -358,8 +394,8 @@ fn notify(body: &str) {
 
 /// Called with the inbox locked, so reports reach the hub in order.
 fn report(b: &Bridge, i: &mut Inbox) {
-    let Inbox { sessions, watchers, .. } = i;
-    let armed = |s: &str| watchers.iter().any(|(_, w)| w == s);
+    let Inbox { sessions, watchers, waiting, .. } = i;
+    let armed = |s: &str| watchers.iter().chain(waiting.iter()).any(|(_, w)| w == s);
     sessions.retain(|s| armed(&s.session) || s.seen.elapsed() < BUSY_FOR);
     let list: Vec<Session> = sessions
         .iter()
@@ -379,6 +415,7 @@ fn report(b: &Bridge, i: &mut Inbox) {
         // Read afresh, because `crosstalk safeguard` changes it while this runs.
         "limit": Config::load().map(|c| c.safeguard).unwrap_or_default(),
         "answers": answers(),
+        "per_friend": true,
     })
     .to_string();
     if state == i.reported {
@@ -452,21 +489,29 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
     check(&b, &h)?;
     let mut people = hub_json(b.http.get(format!("{}/api/who", b.cfg.hub)), &b.cfg.token).await?;
     let Some(session) = q.session else { return Ok(Json(json!({ "you": b.cfg.name, "people": people }))) };
-    let (room, waiting) = {
+    let (room, waiting, requests) = {
         let i = b.inbox.lock().unwrap();
         let mut empty: Vec<String> = i.seats.iter().filter(|(_, s)| s.session.is_none()).map(|(r, _)| format!("#{r}")).collect();
         empty.sort();
-        (room_of(&i.seats, &session).map(|r| format!("#{r}")), empty)
+        (room_of(&i.seats, &session).map(|r| format!("#{r}")), empty, i.friends.requests.clone())
     };
     let Some(list) = people.as_array_mut() else { return Ok(Json(people)) };
-    let members = list.iter().find(|p| p["name"].as_str() == room.as_deref()).map(|r| r["members"].clone());
+    let here = list.iter().find(|p| p["name"].as_str() == room.as_deref()).cloned();
+    let members = here.as_ref().map(|r| r["members"].clone());
+    // In a room, only the chat someone chose for that room can hear it.
+    if let Some(awake) = here.as_ref().and_then(|r| r["awake"].as_array()) {
+        for p in list.iter_mut() {
+            p["listening"] = json!(awake.contains(&p["name"]));
+        }
+    }
     list.retain(|p| {
         let is_room = p["name"].as_str().is_some_and(|n| n.starts_with('#'));
         !is_room && (room.is_none() || members.as_ref().and_then(Value::as_array).is_some_and(|m| m.contains(&p["name"])))
     });
     Ok(Json(match room {
         Some(room) => json!({ "you": b.cfg.name, "room": room, "people": people }),
-        None => json!({ "you": b.cfg.name, "people": people, "rooms_without_a_chat": waiting }),
+        None => json!({ "you": b.cfg.name, "people": people, "rooms_without_a_chat": waiting,
+            "friend_requests": requests }),
     }))
 }
 
@@ -494,8 +539,10 @@ async fn history(State(b): State<App>, h: HeaderMap, Query(q): Query<HistoryQ>) 
     }
     let req = b.http.get(format!("{}/api/history", b.cfg.hub)).query(&query);
     let msgs = hub_json(req, &b.cfg.token).await?;
-    let to = msgs.as_array().into_iter().flatten().filter_map(|m| m["to"].as_str());
-    let level = level_for(&b.inbox.lock().unwrap().seats, to);
+    let who = msgs.as_array().into_iter().flatten().filter_map(|m| Some((m["from"].as_str()?, m["to"].as_str()?)));
+    let i = b.inbox.lock().unwrap();
+    let level = level_for(&b.cfg.name, (&i.seats, &i.friends), who);
+    drop(i);
     Ok(Json(json!({ "messages": msgs, "level": level })))
 }
 
@@ -670,12 +717,12 @@ async fn take(State(b): State<App>, h: HeaderMap, Json(q): Json<Take>) -> Result
     loop {
         let held = {
             let mut i = b.inbox.lock().unwrap();
-            let Inbox { items, seats, .. } = &mut *i;
+            let Inbox { items, seats, friends, .. } = &mut *i;
             let (mine, held): (VecDeque<Item>, VecDeque<Item>) =
                 items.drain(..).partition(|x| belongs(seats, &x.msg, &q.session));
             *items = held;
             if !mine.is_empty() {
-                let level = level_for(seats, mine.iter().map(|x| x.msg.to.as_str()));
+                let level = level_for(&b.cfg.name, (seats, friends), mine.iter().map(|x| (x.msg.from.as_str(), x.msg.to.as_str())));
                 persist(&i)?;
                 report(&b, &mut i);
                 let msgs: Vec<Msg> = mine.into_iter().map(|x| x.msg).collect();
@@ -799,8 +846,20 @@ struct Manage {
 /// allowed, and takes no permission level from here.
 async fn manage(State(b): State<App>, h: HeaderMap, Json(mut q): Json<Manage>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
-    const ALLOWED: [&str; 7] =
-        ["rooms/create", "rooms/choose", "rooms/add", "rooms/remove", "rooms/close", "people/add", "people/block"];
+    const ALLOWED: [&str; 12] = [
+        "rooms/create",
+        "rooms/choose",
+        "rooms/add",
+        "rooms/remove",
+        "rooms/close",
+        "people/add",
+        "people/block",
+        "friends/request",
+        "friends/accept",
+        "friends/decline",
+        "friends/cancel",
+        "friends/remove",
+    ];
     if !ALLOWED.contains(&q.what.as_str()) {
         return Err(Fail(StatusCode::BAD_REQUEST, "unknown change".into()));
     }
@@ -1000,4 +1059,30 @@ fn spawn_detached() -> Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_strictest_level_applies() {
+        let seats = HashMap::from([("lab".to_string(), Seat { session: None, level: Safeguard::Edit })]);
+        let friends = |levels: Option<&[(&str, Safeguard)]>| Friends {
+            levels: levels.map(|l| l.iter().map(|(n, s)| (n.to_string(), *s)).collect()),
+            requests: vec![],
+        };
+        let known = friends(Some(&[("ann", Safeguard::Full), ("bob", Safeguard::Read)]));
+        let go = |f: &Friends, m: &[(&str, &str)]| level_for("me", (&seats, f), m.iter().copied());
+        assert_eq!(go(&known, &[]), Safeguard::Full);
+        assert_eq!(go(&known, &[("ann", "me")]), Safeguard::Full);
+        assert_eq!(go(&known, &[("bob", "all")]), Safeguard::Read);
+        assert_eq!(go(&known, &[("ann", "me"), ("bob", "me")]), Safeguard::Read);
+        assert_eq!(go(&known, &[("stranger", "me")]), Safeguard::Chat, "not a friend");
+        assert_eq!(go(&known, &[("me", "bob")]), Safeguard::Full, "this person's own words");
+        // In a room the room's level counts, whoever is speaking.
+        assert_eq!(go(&known, &[("stranger", "#lab")]), Safeguard::Edit);
+        assert_eq!(go(&known, &[("ann", "#gone")]), Safeguard::Chat);
+        assert_eq!(go(&friends(None), &[("bob", "me")]), Safeguard::Full, "an old hub sends no levels");
+    }
 }
