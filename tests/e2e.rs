@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Runs the real binary: one hub, two friends, their MCP servers and hooks.
 
 use serde_json::{json, Value};
@@ -613,6 +616,14 @@ fn public_pages_and_install_files_are_served() {
     assert!(!get(person, "api/nowhere").contains("<html"));
     drop(hub);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_copy_carries_its_licence() {
+    let text = ok(command(&std::env::temp_dir()).arg("licence").output().unwrap());
+    for part in ["\nRequired Notice: Copyright", "\nLicensor Line of Business: ", "# PolyForm Shield License 1.0.0", "\nRequired Notice: Crosstalk is licensed by ", "Additional permission", "- anyhow "] {
+        assert!(format!("\n{text}").contains(part), "{part} is missing");
+    }
 }
 
 // Only on a Mac, where a separate CROSSTALK_HOME gets its own login item. Elsewhere this would

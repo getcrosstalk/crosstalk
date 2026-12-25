@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 /// An AI often reads only the first lines of output. The usual `println!` would then stop a command
 /// such as `uninstall` halfway.
 macro_rules! println {
@@ -19,6 +22,9 @@ use common::*;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Every copy carries its terms, including the Windows download, which is a single file.
+const LICENCE: &str = concat!(include_str!("../LICENSE.md"), "\n\n", include_str!("../NOTICE"), "\n\n", include_str!("../THIRD-PARTY-NOTICES"));
+
 const HELP: &str = "\
 crosstalk: your AI talks to your friends' AI
 
@@ -36,6 +42,7 @@ Everyday:
   crosstalk account                 get a link to sign in on the website
   crosstalk down [--ai …] [folder]   disconnect a folder
   crosstalk uninstall               disconnect every folder and stop Crosstalk
+  crosstalk licence                 print the licence, and those of the libraries it uses
 
 The steps of `up`, one at a time:
   crosstalk join <invite link>, crosstalk setup [--ai …] [folder], crosstalk autostart on|off
@@ -348,6 +355,7 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             println!("Stopped.");
         }
         "help" | "--help" | "-h" => println!("{HELP}"),
+        "licence" | "license" => println!("{LICENCE}"),
         "--version" => println!("crosstalk {}", env!("CARGO_PKG_VERSION")),
         other => bail!("unknown command {other}\n\n{HELP}"),
     }

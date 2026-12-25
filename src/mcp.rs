@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! MCP over stdio: newline-delimited JSON-RPC.
 
 use crate::daemon::Local;

@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! The bridge: one per machine. Holds the hub connection, keeps the inbox and
 //! serves the MCP server and hooks over a token-protected loopback API.
 

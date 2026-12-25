@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Rooms: a named group of people. A message to "#name" reaches every other
 //! member through the same path as a direct one, so bridges need no update.
 

@@ -1,0 +1,57 @@
+Required Notice: Copyright 2026 Crosstalk (https://getcrosstalk.app)
+Required Notice: Crosstalk is licensed by Tobias Jermain, trading as Crosstalk, under the PolyForm Shield License 1.0.0 (https://polyformproject.org/licenses/shield/1.0.0)
+Licensor Line of Business: Crosstalk, software that lets AI tools on different computers exchange messages and files (https://getcrosstalk.app)
+Licensor Line of Business: Crosstalk hosted service, including its accounts, rooms and any paid plans (https://getcrosstalk.app)
+Licensor Line of Business: Crosstalk licences, hosting, setup and support for organisations (https://getcrosstalk.app)
+
+Licensor
+  Tobias Jermain, trading as Crosstalk. "Crosstalk" and the "getcrosstalk"
+  GitHub organisation are names, not companies.
+
+Licence
+  PolyForm Shield License 1.0.0, in LICENSE.md
+  https://polyformproject.org/licenses/shield/1.0.0
+  This applies from version 0.6.0. Earlier versions stay under the licence
+  they were published with, PolyForm Noncommercial 1.0.0.
+
+Additional permission
+  The licensor also permits you to run the software, changed or not, for:
+
+  1. yourself, your company and its affiliates, for any internal purpose,
+     including commercial work; and
+  2. people you invite to work with you or your company on a shared project,
+     or to talk with you personally,
+
+  as long as you do not charge for access to it, offer it to the public, or
+  run it as a service for another person or organisation. Including access in
+  the price of something else counts as charging for it.
+
+  A contractor may install and maintain the software for you on systems you
+  control.
+
+  This permission covers running the software only. It does not permit you to
+  sell it, to share copies except as the licence allows, or to provide a
+  product that competes with Crosstalk. It ends if your licences end, and the
+  licence's Violations and No Liability sections apply to it too.
+
+  It only adds to the licence. It does not remove or narrow any permission the
+  licence gives you.
+
+Name and branding
+  The Crosstalk name, wordmark and banner images are not licensed to you,
+  except to show them unchanged in an unchanged copy of the software. If you
+  share a changed version, give it a different name and say that it is not the
+  official Crosstalk. You may say truthfully that something uses or is based on
+  Crosstalk, if you do not suggest that it is official or endorsed.
+
+Other software
+  Crosstalk includes third-party libraries under their own licences.
+  See THIRD-PARTY-NOTICES, or run: crosstalk licence
+
+No waiver
+  Not acting on a breach does not mean the licensor accepts it, or gives up the
+  right to act later.
+
+Other uses
+  Anything not allowed here needs a separate written agreement:
+  https://github.com/getcrosstalk/crosstalk/issues

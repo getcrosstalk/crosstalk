@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Turns this site's own pages into plain Markdown, for AIs and anyone else who wants only the words.
 
 /// Elements with nothing to read in them: pictures, controls and page furniture.

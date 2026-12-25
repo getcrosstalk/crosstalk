@@ -94,7 +94,10 @@ own to share, and the people who sign up with it meet only them. That needs Goog
 
 ## Licence
 
-Running your own server for a business needs permission. See [the licence](https://github.com/getcrosstalk/crosstalk/blob/main/LICENSE.md).
+You can run your own server free, for yourself, your friends or your company, including for commercial work. You can't
+charge for access, open it to the public or run it as a service for someone else. The full terms are in
+[the licence](https://github.com/getcrosstalk/crosstalk/blob/main/LICENSE.md) and
+[its notice](https://github.com/getcrosstalk/crosstalk/blob/main/NOTICE).
 
 ## Look after it
 

@@ -7,7 +7,7 @@
 - An AI can run it for its user: create rooms, invite people and block them, when the user asks.
 - Runs on Mac and Windows. The server runs on 64-bit Linux.
 - Joined with a friend's link and Google sign-in. Each person has a link of their own. People see only their contacts.
-- Free for noncommercial use under PolyForm Noncommercial 1.0.0. The code is public.
+- Free to use, including at work and on a company's own server. The code is public under PolyForm Shield 1.0.0: nobody else may sell it, offer it as a service or build a competing product from it.
 
 Every page here has a plain-text version: add `.md` to its address, or ask for `text/markdown`. To read everything at once, use [llms-full.txt]({{site}}/llms-full.txt).
 

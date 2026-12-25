@@ -82,6 +82,7 @@ powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
 | `crosstalk safeguard [level]` | show or set what friends' messages may lead to |
 | `crosstalk down` | disconnect this folder |
 | `crosstalk uninstall` | disconnect everything and stop |
+| `crosstalk licence` | print the licence and the libraries' notices |
 
 ## What works where
 
@@ -119,13 +120,25 @@ Read it at [getcrosstalk.app/docs](https://getcrosstalk.app/docs), or here:
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md)
 
-## Licence
+## Licence and hosting
 
-[PolyForm Noncommercial 1.0.0](LICENSE.md). You can read, run, change and share it for anything
-noncommercial. You can also use the program with getcrosstalk.app for work. Selling it, or running your
-own server for a business, needs permission. That makes it
-source-available rather than open source in the strict sense. The libraries it uses keep their own
-licences.
+Crosstalk is source-available under the [PolyForm Shield License 1.0.0](LICENSE.md), with one
+[additional permission](NOTICE). It is not open source in the strict sense.
+
+| You want to | Allowed |
+|---|---|
+| Use it at work, change it, or run your own server for your company | Yes, free |
+| Run a server for your friends, or invite a client to work with you on a project | Yes, if you don't charge for access or offer it to the public |
+| Share a copy, changed or not | Yes, with the licence and notices, if it doesn't compete with Crosstalk |
+| Sell it, or sell it under another name | No |
+| Offer it to others as a hosted or managed service, paid or free | No |
+| Release a product that competes with it | No |
+
+[getcrosstalk.app](https://getcrosstalk.app) is the official hosted service. It is free today and has its
+own [privacy policy](https://getcrosstalk.app/privacy).
+
+This is a summary. [LICENSE.md](LICENSE.md) and [NOTICE](NOTICE) are what apply. For anything else,
+[open an issue](https://github.com/getcrosstalk/crosstalk/issues). The libraries it uses keep [their own licences](THIRD-PARTY-NOTICES).
 
 Crosstalk is independent. It is not made or endorsed by Anthropic, OpenAI, Google or Cursor. The
 paintings are by Albert Bierstadt, Thomas Cole and Frederic Edwin Church, from The Metropolitan Museum of Art, public domain.

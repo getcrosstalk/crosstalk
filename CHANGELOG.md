@@ -3,6 +3,16 @@
 What changed in each version of Crosstalk, newest first. `crosstalk --version` prints yours. To update, run the
 [installer](https://getcrosstalk.app/install) again; it keeps your settings.
 
+## 0.6.0
+
+25 December 2026. A new licence: companies can run their own server free.
+
+- Crosstalk is now under the [PolyForm Shield License 1.0.0](https://github.com/getcrosstalk/crosstalk/blob/main/LICENSE.md).
+  You can use it, change it and run your own server at work, free. Before, a business needed permission for its own server.
+- Nobody else can sell Crosstalk, offer it to others as a service, even a free one, or use it to make a competing product.
+- Versions up to 0.5.1 stay under the licence they came with, PolyForm Noncommercial 1.0.0.
+- `crosstalk licence` prints the licence, and the notices of every library Crosstalk uses.
+
 ## Website and documentation
 
 25 December 2026. Nothing to install.

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Crosstalk (https://getcrosstalk.app)
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
 # Invite or revoke people. Run on the server.
 #   deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 #   deploy/hub-admin.sh revoke sam

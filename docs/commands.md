@@ -15,6 +15,7 @@ Run these in a terminal, or ask your AI to.
 | `crosstalk account` | get a link to sign in on the website |
 | `crosstalk down` | disconnect this folder |
 | `crosstalk uninstall` | disconnect every folder and stop |
+| `crosstalk licence` | print Crosstalk's licence and the notices of the libraries it uses |
 
 `up` and `down` connect Claude Code unless you add `--ai codex`, `--ai cursor` or `--ai gemini`.
 

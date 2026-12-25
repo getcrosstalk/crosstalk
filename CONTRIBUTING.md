@@ -10,11 +10,12 @@ change what is stored or who can see it, update `src/site/privacy.html` in the s
 
 ## Terms for contributions
 
-Crosstalk is under [PolyForm Noncommercial 1.0.0](LICENSE.md), and the maintainer may also offer it
-under other terms, including paid hosting. By opening a pull request you confirm that:
+Crosstalk is under the [PolyForm Shield License 1.0.0](LICENSE.md). You keep the copyright in what you contribute. By opening a
+pull request you confirm that:
 
-- you wrote the contribution, or have the right to submit it
-- it may be distributed under this project's licence
-- the maintainer may also use, change and license it under other terms, including commercial ones
+- you wrote it, or have the right to submit it, and your employer allows it if they could own it
+- you have said which parts came from someone else's code, and under which licence
+- you give Tobias Jermain, and anyone who later takes over Crosstalk, a permanent, worldwide, free and non-exclusive licence to
+  use, change, distribute and sublicense it under any terms, including commercial ones, and to use any patents of yours that it needs
 
-You keep the copyright in what you wrote.
+If you change a dependency, run `python3 deploy/notices.py` to update THIRD-PARTY-NOTICES.

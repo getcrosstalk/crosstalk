@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Who knows whom. People see and reach only their contacts: whoever they
 //! invited, whoever invited them, and anyone they share a room with. Blocking
 //! hides two people from each other everywhere.

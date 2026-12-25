@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Web accounts: "Sign in with Google" tied to a hub name.
 //!
 //! The browser gets an ID token from Google and posts it here, so only the

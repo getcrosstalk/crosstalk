@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Claude Code hooks: wake an idle session, and enforce the safeguard on turns
 //! that have taken in a friend's words.
 //!

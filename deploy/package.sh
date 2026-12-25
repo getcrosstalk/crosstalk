@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
+# Copyright 2026 Crosstalk (https://getcrosstalk.app)
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
 # Builds the downloads for Mac and Windows into dist/. Run on a Mac with Rust and mingw-w64.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mac=(aarch64-apple-darwin x86_64-apple-darwin) win=x86_64-pc-windows-gnu
+
+python3 deploy/notices.py --check
 
 # Keeps this computer's folder names out of the programs.
 S=$'\x1f'

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Crosstalk (https://getcrosstalk.app)
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
 # Run on the server, from a copy of this folder. Builds the hub and runs it as a
 # systemd service on 127.0.0.1:8787. HTTPS is set up separately.
 set -euo pipefail

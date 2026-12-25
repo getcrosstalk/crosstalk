@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Wires a project folder into Claude Code, and optionally starts the bridge at login.
 
 use anyhow::{bail, Context, Result};

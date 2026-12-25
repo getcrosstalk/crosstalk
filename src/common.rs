@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! Types and helpers shared by the hub, the bridge, the MCP server and the hooks.
 
 use anyhow::{bail, Context, Result};

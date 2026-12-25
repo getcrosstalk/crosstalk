@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Crosstalk (https://getcrosstalk.app)
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
 # Installs or updates the crosstalk program for this user. No administrator rights needed.
 # Usage: sh install.sh
 set -eu

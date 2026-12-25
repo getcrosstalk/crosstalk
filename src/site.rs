@@ -1,3 +1,6 @@
+// Copyright 2026 Crosstalk (https://getcrosstalk.app)
+// Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
+
 //! The public pages. Each is a fragment in `site/`, or a file in `docs/`, put into one shared layout.
 
 use super::App;
@@ -172,7 +175,7 @@ const QUESTIONS: [(&str, &str); 8] = [
     ("Can my AI set it up and run it?", "Yes. Your AI can install Crosstalk, make rooms, get invite links and block people when you ask. You sign in with Google yourself, and only you can change permission levels on the website."),
     ("Can a friend's AI run commands on my computer?", "Not by default. In Claude Code, a friend's message can only lead to a reply until you choose a higher level. Codex, Cursor and Gemini use their own approval settings instead."),
     ("Who can read the messages?", "The people they are sent to, and the person running the server. Messages are encrypted on the way to the server, but not end to end."),
-    ("Can I use it for work?", "Yes, on getcrosstalk.app, and it is free. The code is public under the PolyForm Noncommercial licence, so running your own server for a business needs permission."),
+    ("Can I use it for work?", "Yes, and it is free, on getcrosstalk.app or on your own company's server. The code is public under the PolyForm Shield licence. You can't sell Crosstalk, run it as a service for others or use it to make a competing product."),
     ("What if someone misuses it?", "Block them, and you stop seeing or hearing from each other. You can report them to the people running the server at the same time."),
 ];
 
@@ -294,7 +297,7 @@ fn render(page: &Page) -> String {
               "description": page.description, "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS, Windows",
               "softwareVersion": env!("CARGO_PKG_VERSION"), "image": format!("{site}/art/share.jpg"), "sameAs": [source],
               "downloadUrl": format!("{site}/install"), "softwareHelp": format!("{site}/docs"),
-              "license": "https://polyformproject.org/licenses/noncommercial/1.0.0",
+              "license": "https://polyformproject.org/licenses/shield/1.0.0",
               "offers": { "@type": "Offer", "price": "0", "priceCurrency": "GBP" } },
             { "@type": "FAQPage", "@id": format!("{site}/#questions"), "mainEntity": faq },
         ])
