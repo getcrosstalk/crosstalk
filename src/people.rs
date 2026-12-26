@@ -148,8 +148,8 @@ pub fn welcome(db: &Connection, name: &str, inviter: &str, room: &str) -> Result
         return Ok(());
     }
     befriend(db, name, inviter)?;
-    // The inviter may have left the room, or it may have closed or filled up, since.
-    if inviter != name && !room.is_empty() && rooms::others(db, room, inviter)?.is_some() {
+    // The inviter may have left the room or lost the right to add people, or it may have closed or filled up, since.
+    if inviter != name && !room.is_empty() && rooms::may_add(db, room, inviter)? {
         let _ = rooms::join_room(db, room, name, inviter);
     }
     Ok(())
@@ -342,10 +342,10 @@ pub fn sign_up(db: &Connection, who: &Newcomer, code: &str, name: Option<&str>) 
         return Err(fail(StatusCode::FORBIDDEN, "this Google account was removed from this server"));
     }
     let state = standing::admission(db, &inviter, who.email)?;
-    let admin = standing::of(db, &inviter)?.0 >= standing::Role::Admin;
+    let staff = standing::of(db, &inviter)?.0.may(standing::Can::Add);
     let week: i64 =
         db.query_row("SELECT COUNT(*) FROM referred WHERE inviter=?1 AND ts>=?2", params![inviter, now() - WEEK], |r| r.get(0))?;
-    if !admin && week >= WEEKLY_SIGN_UPS {
+    if !staff && week >= WEEKLY_SIGN_UPS {
         return Err(fail(StatusCode::TOO_MANY_REQUESTS, "this link has reached its limit for the week; try again in a few days"));
     }
     let Some(name) = name else { return Ok(SignUp::NeedsName(suggest(db, who.first_name)?)) };
@@ -398,11 +398,14 @@ async fn invite(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Invite
         return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "this server has no Google sign-in, so an admin adds new people by name on the website. To connect with someone already here, send them a friend request"));
     }
     let db = hub.db.lock().unwrap();
-    if !standing::can_bring(&db, standing::of(&db, &me)?.0)? {
-        return Err(fail(StatusCode::FORBIDDEN, "on this server only admins can bring in new people. To connect with someone already here, send them a friend request"));
+    if !standing::can_bring(&db, &standing::of(&db, &me)?.0)? {
+        return Err(fail(StatusCode::FORBIDDEN, "your role on this server can't bring in new people. To connect with someone already here, send them a friend request"));
     }
-    if !q.room.is_empty() && rooms::others(&db, &q.room, &me)?.is_none() {
-        return Err(fail(StatusCode::NOT_FOUND, "you are not in that room"));
+    if !q.room.is_empty() {
+        let place = rooms::place(&db, &q.room, &me)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "you are not in that room"))?;
+        if place.part < place.adding {
+            return Err(fail(StatusCode::FORBIDDEN, rooms::who_adds(place.adding)));
+        }
     }
     let link = referral_link(&hub, &db, &me, &q.room, q.fresh)?;
     Ok(Json(json!({ "link": link, "joined_through_you": brought(&db, &me)?.len() })))
@@ -410,9 +413,10 @@ async fn invite(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Invite
 
 /// What a link leads to, for the sign-up page.
 async fn look(State(hub): State<App>, Json(q): Json<Accept>) -> Result<Json<Value>, Fail> {
-    let (from, room) = referral(&hub.db.lock().unwrap(), &q.code)?
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "This link no longer works. Ask your friend for a new one."))?;
-    Ok(Json(json!({ "from": from, "room": room })))
+    let db = hub.db.lock().unwrap();
+    let (from, room) =
+        referral(&db, &q.code)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "This link no longer works. Ask your friend for a new one."))?;
+    Ok(Json(json!({ "display": profiles::of(&db, &from)?.display, "from": from, "room": room })))
 }
 
 #[derive(Deserialize)]
@@ -481,6 +485,7 @@ async fn block(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Block>)
     }
     db.execute("INSERT OR IGNORE INTO blocks VALUES(?1,?2)", [&me, &q.name])?;
     friends::settle(&db, &me, &q.name)?;
+    waiting::part(&db, &me, &q.name, true)?;
     rooms::push(&hub, &db, &[me, q.name])?;
     Ok(Json(json!({ "blocked": true, "reported": q.report.is_some() })))
 }
@@ -535,13 +540,13 @@ mod tests {
             assert_eq!(go(&format!("s{n}"), "", "aa", Some(&format!("p{n}"))), "done");
         }
         assert_eq!(go("last", "", "aa", None), "429");
-        standing::set_role(&db, "ann", standing::Role::Admin).unwrap();
+        standing::set_role(&db, "ann", "admin").unwrap();
         assert_eq!(go("last", "", "aa", None), "friend", "an admin has no limit");
 
         // Where admins approve people, someone new waits, and is seen by nobody until then.
-        use standing::{Joining, Role, Rules, State};
+        use standing::{Joining, Rules, State};
         let state = |name: &str| standing::of(&db, name).unwrap().1;
-        standing::set_role(&db, "ann", Role::Member).unwrap();
+        standing::set_role(&db, "ann", standing::MEMBER).unwrap();
         standing::set_rules(&db, Rules { joining: Joining::Approval, ..Default::default() }).unwrap();
         db.execute("UPDATE referred SET ts=0", []).unwrap();
         assert_eq!(go("w1", "", "aa", Some("wes")), "done");

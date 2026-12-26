@@ -5,6 +5,8 @@
 #   deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 #   deploy/hub-admin.sh people
 #   deploy/hub-admin.sh role sam admin
+#   deploy/hub-admin.sh roles
+#   deploy/hub-admin.sh reports
 #   deploy/hub-admin.sh suspend sam
 #   deploy/hub-admin.sh revoke sam
 #   deploy/hub-admin.sh rules joining approval

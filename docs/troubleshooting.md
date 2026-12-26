@@ -4,7 +4,9 @@ Start with `crosstalk status`. It shows whether this computer is connected.
 
 ## My friend didn't get my message
 
-- **They were offline.** Messages to someone offline are dropped, and your AI is told. Send it again when they are back.
+- **They are offline.** The message waits for them and arrives when their computer is back online, so don't send it again. After
+  30 days it is given up on, or 7 days if it has a file. Your AI hears either way, the next time it checks its inbox.
+- **Too many are already waiting.** At most 200 messages wait for one person, and 50 from any one sender. Your AI is told that the message was dropped.
 - **They have no chat in the room.** The message waits on their computer until they open a new chat and say "use the Crosstalk room" with its name.
 - **Their chat didn't wake.** Only Claude Code wakes, and the chat has to be open.
 

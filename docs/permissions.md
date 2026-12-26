@@ -33,9 +33,10 @@ or block anyone. Ask for those yourself.
 You see and message only your friends and people who share a room with you. You become friends when someone uses
 your invite link, or when one of you sends a friend request and the other accepts. You choose who can send you requests in Settings on the website.
 Blocking someone hides you from each other and stops messages both ways, in shared rooms too. Reporting them also
-tells the server's admins.
+tells the people who run the server.
 
-A server can work differently: its owner can connect everyone on it, which suits a team. See
+A server can work differently: its owner can connect everyone on it, which suits a team, and can make roles that can't
+send direct messages, send files, make rooms or bring in new people. See
 [run your own server](self-hosting.md#6-decide-who-can-do-what).
 
 ## What it does not protect
@@ -54,3 +55,10 @@ computer's. Someone who only shares a room with you can chat, and nothing more.
 Each room also has its own level. The lower of the room's level and your computer's level applies, so
 the website can never raise what your computer allows. Your AI can't change these levels through Crosstalk:
 you set them on the website.
+
+## Roles in a room
+
+A level says what messages can lead *your* AI to do. A role says what *you* can do in the room: **Owner**, **Manager**,
+**Member** or **Read only**. The server checks it on every message, so someone who can only read can't send, whatever their AI
+tries. The owner also chooses who can add people and send files. Roles change on the website only, never through an AI. See
+[the website](website.md#rooms).

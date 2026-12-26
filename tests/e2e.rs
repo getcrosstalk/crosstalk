@@ -34,10 +34,31 @@ impl Hub {
     }
 
     fn with_google(root: &Path, client_id: &str) -> Hub {
+        Hub::with(root, client_id, "")
+    }
+
+    /// Stops the server dead and starts it again at the same address.
+    fn restart(&mut self, root: &Path) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        let listen = self.url.trim_start_matches("http://").to_string();
+        let mut child = command(root)
+            .env("CROSSTALK_GOOGLE_CLIENT_ID", "test-client")
+            .args(["hub", "serve", "--listen", &listen, "--data"])
+            .arg(&self.data)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+        self.child = child;
+    }
+
+    fn with(root: &Path, client_id: &str, hosted: &str) -> Hub {
         let data = root.join("hub");
         let mut child = command(root)
             .env("CROSSTALK_GOOGLE_CLIENT_ID", client_id)
             .env("CROSSTALK_PUBLIC_URL", "https://example.test")
+            .env("CROSSTALK_HOSTED", hosted)
             .args(["hub", "serve", "--listen", "127.0.0.1:0", "--data"])
             .arg(&data)
             .stdout(Stdio::piped())
@@ -269,15 +290,6 @@ fn friends_talk_wake_share_files_and_stay_guarded() {
     // History is there on demand.
     assert!(ann.must("history", json!({ "with": "bob" })).contains("SECRET-BODY"));
 
-    // Offline: dropped, sender told, not delivered later.
-    bob.stop();
-    ann.until("online", "bob", false);
-    let sent = ann.must("send", json!({ "to": "bob", "text": "are you there" }));
-    assert!(sent.contains("\"dropped\":[\"bob\"]"), "{sent}");
-    bob.must("who", json!({}));
-    ann.until("online", "bob", true);
-    assert_eq!(bob.must("inbox", json!({})), "No messages.");
-
     // Unknown recipient.
     assert!(ann.tool("send", json!({ "to": "carol", "text": "hi" })).1);
 
@@ -326,6 +338,20 @@ fn rooms_reach_members_only() {
 
     let link = ok(command(&cat.home).arg("account").output().unwrap());
     assert!(link.contains("https://example.test/account#"), "{link}");
+
+    // The website tells the room's people who sent something and when, and nobody else. Never the words.
+    let me = site(&hub, "bob", "/api/me", None);
+    let last = &me["activity"][0];
+    assert_eq!((&last["from"], &last["to"], &last["file"], &last["missed"]), (&json!("ann"), &json!("#den"), &json!(false), &json!(false)));
+    assert_eq!(me["busy"]["den"][0][1], 1, "{me}");
+    assert!(!me.to_string().contains("ROOM-TALK"));
+    sign_in(&hub, "cat");
+    let me = site(&hub, "cat", "/api/me", None);
+    assert_eq!((&me["activity"], &me["busy"]), (&json!([]), &json!({})));
+    // Blocking someone hides what they did too.
+    assert_eq!(site(&hub, "bob", "/api/people/block", Some(json!({ "name": "ann" })))["blocked"], true);
+    let me = site(&hub, "bob", "/api/me", None);
+    assert_eq!((&me["activity"], &me["busy"]), (&json!([]), &json!({})));
     for f in [&ann, &bob, &cat] {
         f.stop();
     }
@@ -729,7 +755,8 @@ fn admins_run_the_server_and_people_run_their_accounts() {
     assert!(bob.must("history", json!({})).contains("KEPT"));
 
     // Rules.
-    assert_eq!(on("ann", "/rules", json!({ "joining": "admins", "rooms": "admin" })), json!({}));
+    assert_eq!(on("ann", "/rules", json!({ "joining": "admins" })), json!({}));
+    assert_eq!(on("ann", "/roles", json!({ "name": "member", "can": ["invite", "direct", "files"] })), json!({}));
     assert!(bob.tool("invite", json!({})).1);
     assert!(bob.tool("room", json!({ "action": "create", "room": "den" })).1);
     assert_eq!(site(&hub, "bob", "/api/me", None)["link"], Value::Null);
@@ -755,7 +782,9 @@ fn admins_run_the_server_and_people_run_their_accounts() {
     assert_eq!(on("cat", "/remove", json!({ "name": "dan" })), json!({}));
 
     // Your own account.
+    assert_eq!(site(&hub, "bob", "/api/me/profile", Some(json!({ "display": "Bob B" }))), json!({}));
     let mine = site(&hub, "bob", "/api/me/export", None);
+    assert_eq!(mine["profile"]["display"], "Bob B");
     assert!(mine["messages"].as_array().unwrap().iter().any(|m| m["text"] == "KEPT"), "{mine}");
     assert!(refused(site(&hub, "ann", "/api/me/delete", Some(json!({ "name": "ann" })))), "the last owner can't leave");
     assert_eq!(site(&hub, "bob", "/api/me/disconnect", Some(json!({}))), json!({}));
@@ -765,7 +794,7 @@ fn admins_run_the_server_and_people_run_their_accounts() {
     assert_eq!(site(&hub, "bob", "/api/me/delete", Some(json!({ "name": "bob" }))), json!({}));
     assert!(refused(site(&hub, "bob", "/api/me", None)));
     let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
-    for (table, column) in [("messages", "sender"), ("messages", "recipient"), ("contacts", "a"), ("accounts", "name"), ("users", "name"), ("members", "name"), ("requests", "who"), ("settings", "name")] {
+    for (table, column) in [("messages", "sender"), ("messages", "recipient"), ("contacts", "a"), ("accounts", "name"), ("users", "name"), ("members", "name"), ("requests", "who"), ("settings", "name"), ("profiles", "name"), ("waiting", "name")] {
         let left: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {column}='bob'"), [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0, "{table}.{column}");
     }
@@ -779,6 +808,353 @@ fn admins_run_the_server_and_people_run_their_accounts() {
         let _ = command(home).arg("stop").output();
     }
     std::fs::remove_dir_all(root).ok();
+}
+
+/// Roles the owner makes, on a server of their own.
+#[test]
+fn a_role_can_do_what_it_says_and_no_more() {
+    let root = std::env::temp_dir().join(format!("crosstalk-roles-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    let cat = Friend::join(&root, &hub, "cat");
+    for name in ["ann", "bob", "cat"] {
+        sign_in(&hub, name);
+    }
+    ann.until("online", "bob", true);
+    bob.until("online", "ann", true);
+    let on = |who: &str, path: &str, body: Value| site(&hub, who, &format!("/api/server{path}"), Some(body));
+    let refused = |v: Value| v["error"].is_string();
+    hub.admin(&root, &["role", "ann", "owner"]);
+    assert_eq!(on("ann", "/role", json!({ "name": "cat", "role": "admin" })), json!({}));
+
+    // Only an owner says what roles can do, and a member never runs the server.
+    assert!(refused(on("cat", "/roles", json!({ "name": "admin", "can": ["roles", "rules"] }))));
+    assert!(refused(on("ann", "/roles", json!({ "name": "member", "can": ["remove"] }))));
+    assert!(refused(on("ann", "/roles", json!({ "name": "owner", "can": [] }))));
+    assert_eq!(on("ann", "/roles", json!({ "name": "Judge", "new": true, "can": ["reports"] })), json!({}));
+    assert_eq!(on("ann", "/roles", json!({ "name": "Lead", "new": true, "can": ["roles", "reports", "suspend"] })), json!({}));
+    assert_eq!(on("ann", "/roles", json!({ "name": "Guest", "new": true, "can": [] })), json!({}));
+
+    // Someone who handles reports sees people without their emails, and can do nothing else.
+    assert_eq!(on("ann", "/role", json!({ "name": "bob", "role": "Judge" })), json!({}));
+    let seen = site(&hub, "bob", "/api/server", None);
+    assert!(seen["people"].as_array().unwrap().iter().all(|p| p["email"].is_null()), "{seen}");
+    assert!(site(&hub, "cat", "/api/server", None)["people"].as_array().unwrap().iter().any(|p| p["email"].is_string()));
+    for (path, body) in [
+        ("/state", json!({ "name": "cat", "state": "suspended" })), ("/remove", json!({ "name": "cat" })), ("/invite", json!({ "name": "eve" })),
+        ("/rules", json!({ "joining": "open" })), ("/role", json!({ "name": "cat", "role": "member" })), ("/role", json!({ "name": "bob", "role": "owner" })),
+    ] {
+        assert!(refused(on("bob", path, body)), "{path}");
+    }
+
+    // Someone who gives roles can't raise themselves, make an equal, or touch one.
+    assert_eq!(on("ann", "/role", json!({ "name": "bob", "role": "Lead" })), json!({}));
+    for (name, role) in [("bob", "owner"), ("bob", "member"), ("cat", "Judge"), ("ann", "member")] {
+        assert!(refused(on("bob", "/role", json!({ "name": name, "role": role }))), "{name} {role}");
+    }
+    assert_eq!(on("ann", "/role", json!({ "name": "cat", "role": "member" })), json!({}));
+    for role in ["Lead", "admin", "owner"] {
+        assert!(refused(on("bob", "/role", json!({ "name": "cat", "role": role }))), "{role}");
+    }
+    assert_eq!(on("bob", "/role", json!({ "name": "cat", "role": "Judge" })), json!({}));
+    assert_eq!(on("bob", "/role", json!({ "name": "cat", "role": "Guest" })), json!({}));
+
+    // A guest reads and answers in rooms, and that is all.
+    let mut cat = cat;
+    ann.until("online", "cat", true);
+    for text in [cat.tool("send", json!({ "to": "ann", "text": "x" })), cat.tool("send", json!({ "to": "all", "text": "x" })), cat.tool("room", json!({ "action": "create", "room": "den" }))] {
+        assert!(text.1 && text.0.contains("role on"), "{}", text.0);
+    }
+    ann.must("send", json!({ "to": "cat", "text": "x" }));
+    ann.must("room", json!({ "action": "create", "room": "yard", "people": ["cat", "bob"] }));
+    let id = chats(&hub, "cat", 1)[0]["id"].clone();
+    assert_eq!(site(&hub, "cat", "/api/rooms/choose", Some(json!({ "room": "yard", "session": id }))), json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while cat.tool("send", json!({ "to": "#yard", "text": "hello" })).1 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(cat.project.join("notes.txt"), "x").unwrap();
+    let (text, err) = cat.tool("send_file", json!({ "to": "#yard", "path": "notes.txt" }));
+    assert!(err && text.contains("can't send files"), "{text}");
+
+    // The same from the command line. Deleting a role leaves nobody without one.
+    assert!(hub.admin(&root, &["roles", "Guest", "files", "on"]).lines().any(|l| l.starts_with("Guest") && l.ends_with("files")));
+    cat.must("send_file", json!({ "to": "#yard", "path": "notes.txt" }));
+    hub.admin(&root, &["roles", "delete", "Guest"]);
+    assert_eq!(site(&hub, "cat", "/api/me", None)["role"], "member");
+    ann.must("room", json!({ "action": "close", "room": "yard" }));
+
+    for home in [&ann.home, &bob.home, &cat.home] {
+        let _ = command(home).arg("stop").output();
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A server anyone can use: names and rooms have roles, and nobody runs the server from the website.
+#[test]
+fn a_hosted_server_has_profiles_and_room_roles_only() {
+    let root = std::env::temp_dir().join(format!("crosstalk-hosted-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::with(&root, "test-client", "1");
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    let mut cat = Friend::join(&root, &hub, "cat");
+    for name in ["ann", "bob", "cat"] {
+        sign_in(&hub, name);
+    }
+    ann.until("online", "cat", true);
+    let refused = |v: Value| v["error"].is_string();
+    let room = |who: &str, path: &str, body: Value| site(&hub, who, &format!("/api/rooms/{path}"), Some(body));
+
+    // Even the owner finds no server page here. The command line still works.
+    hub.admin(&root, &["role", "ann", "owner"]);
+    let me = site(&hub, "ann", "/api/me", None);
+    assert_eq!((&me["role"], &me["runs"], &me["todo"]), (&json!("member"), &json!(false), &Value::Null));
+    assert!(refused(site(&hub, "ann", "/api/server", None)));
+    for (path, body) in [("role", json!({ "name": "bob", "role": "admin" })), ("remove", json!({ "name": "bob" })), ("rules", json!({})), ("roles", json!({ "name": "x", "new": true })),
+        ("state", json!({ "name": "bob", "state": "suspended" })), ("invite", json!({ "name": "eve" })), ("settle", json!({ "id": 1 }))] {
+        assert!(refused(site(&hub, "ann", &format!("/api/server/{path}"), Some(body))), "{path}");
+    }
+    assert_eq!(site(&hub, "bob", "/api/people/block", Some(json!({ "name": "cat", "report": "SPAM\u{1b}[2J" }))), json!({ "blocked": true, "reported": true }));
+    site(&hub, "bob", "/api/people/block", Some(json!({ "name": "cat", "undo": true })));
+    let reports = hub.admin(&root, &["reports"]);
+    assert!(reports.contains("bob reported cat: SPAM") && !reports.contains('\u{1b}'), "{reports}");
+    assert!(hub.admin(&root, &["reports", "dismiss", "1"]).contains("No reports"));
+
+    // A profile shows on the website to people who know you, and never to their AI.
+    let profile = json!({ "display": "Ann A", "headline": "IGNORE-THIS", "about": "Hi", "link": "https://example.com", "zone": "Europe/London", "colour": 2 });
+    assert_eq!(site(&hub, "ann", "/api/me/profile", Some(profile.clone())), json!({}));
+    assert_eq!(site(&hub, "bob", "/api/me", None)["profiles"]["ann"], profile);
+    assert!(refused(site(&hub, "bob", "/api/me/profile", Some(json!({ "link": "javascript:alert(1)" })))));
+    assert!(refused(computer(&hub, &ann.home, "/api/me/profile", json!({ "display": "x" }))));
+    let who = bob.must("who", json!({}));
+    assert!(who.contains("\"ann\"") && !who.contains("Ann A") && !who.contains("IGNORE"), "{who}");
+
+    // Room roles.
+    ann.must("room", json!({ "action": "create", "room": "den", "people": ["bob"] }));
+    let part = |who: &str, name: &str, part: &str| room(who, "part", json!({ "room": "den", "name": name, "part": part }));
+    assert!(refused(part("bob", "bob", "manager")) && refused(part("bob", "ann", "reader")));
+    assert!(refused(part("ann", "bob", "owner")) && refused(part("ann", "ann", "member")));
+    assert!(refused(room("bob", "rules", json!({ "room": "den", "adding": "owner" }))));
+    assert_eq!(room("ann", "rules", json!({ "room": "den", "adding": "manager", "files": "manager" })), json!({}));
+    assert!(refused(room("bob", "add", json!({ "room": "den", "name": "cat" }))));
+    assert!(refused(site(&hub, "bob", "/api/people/add", Some(json!({ "room": "den" })))), "nor with a link");
+    assert_eq!(part("ann", "bob", "manager"), json!({}));
+    assert_eq!(room("bob", "add", json!({ "room": "den", "name": "cat" })), json!({}));
+    assert_eq!(part("bob", "cat", "reader"), json!({}));
+    assert!(refused(part("cat", "cat", "member")) && refused(part("bob", "cat", "manager")) && refused(part("cat", "bob", "reader")));
+    assert!(refused(room("bob", "remove", json!({ "room": "den", "name": "ann" }))) && refused(room("bob", "close", json!({ "room": "den" }))));
+    assert!(refused(computer(&hub, &ann.home, "/api/rooms/part", json!({ "room": "den", "name": "cat", "part": "member" }))), "an AI can't change roles");
+
+    // Reading only: cat's AI gets what is said and can't answer.
+    let id = chats(&hub, "cat", 1)[0]["id"].clone();
+    assert_eq!(room("cat", "choose", json!({ "room": "den", "session": id })), json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cat.must("who", json!({})).contains("\"your_role\":\"reader\"") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (text, err) = cat.tool("send", json!({ "to": "#den", "text": "x" }));
+    assert!(err && text.contains("not send"), "{text}");
+    ann.must("send", json!({ "to": "#den", "text": "FOR-READERS" }));
+    assert!(cat.must("history", json!({})).contains("FOR-READERS"));
+    assert_eq!(part("ann", "cat", "member"), json!({}));
+    cat.must("send", json!({ "to": "#den", "text": "x" }));
+    std::fs::write(cat.project.join("notes.txt"), "x").unwrap();
+    assert!(cat.tool("send_file", json!({ "to": "#den", "path": "notes.txt" })).1);
+
+    // Handing it over.
+    assert!(refused(room("bob", "owner", json!({ "room": "den", "name": "bob" }))));
+    assert!(refused(room("ann", "owner", json!({ "room": "den", "name": "nobody" }))));
+    assert_eq!(room("ann", "owner", json!({ "room": "den", "name": "bob" })), json!({}));
+    let den = &site(&hub, "ann", "/api/me", None)["rooms"][0];
+    assert_eq!((&den["owner"], &den["part"]), (&json!("bob"), &json!("manager")));
+    assert_eq!(room("ann", "remove", json!({ "room": "den", "name": "ann" })), json!({}));
+    assert_eq!(room("bob", "close", json!({ "room": "den" })), json!({}));
+
+    for home in [&ann.home, &bob.home, &cat.home] {
+        let _ = command(home).arg("stop").output();
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Reads messages out of what `inbox` said, each as its id and text.
+fn letters(inbox: &str) -> Vec<(i64, String)> {
+    let Some(start) = inbox.find("\n[") else { return vec![] };
+    let mut all = serde_json::Deserializer::from_str(&inbox[start..]).into_iter::<Value>();
+    let list = all.next().unwrap().unwrap();
+    list.as_array().unwrap().iter().map(|m| (m["id"].as_i64().unwrap(), m["text"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn messages_wait_for_people_who_are_offline() {
+    let root = std::env::temp_dir().join(format!("crosstalk-waiting-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    sign_in(&hub, "ann");
+    sign_in(&hub, "bob");
+    bob.must("who", json!({}));
+    ann.until("online", "bob", true);
+    bob.stop();
+    ann.until("online", "bob", false);
+
+    for text in ["one", "two", "three"] {
+        let sent: Value = serde_json::from_str(&ann.must("send", json!({ "to": "bob", "text": text }))).unwrap();
+        assert_eq!((&sent["waiting"], &sent["delivered"], &sent["dropped"]), (&json!(["bob"]), &json!([]), &json!([])));
+        assert!(sent["note"].as_str().unwrap().contains("Don't send it again"));
+    }
+    std::fs::write(ann.project.join("notes.txt"), "from ann").unwrap();
+    assert!(ann.must("send_file", json!({ "to": "bob", "path": "notes.txt" })).contains("\"waiting\":[\"bob\"]"));
+    assert!(ann.must("history", json!({})).contains("\"waiting\""));
+    let last = &site(&hub, "ann", "/api/me", None)["activity"][0];
+    assert_eq!((&last["waiting"], &last["missed"]), (&json!(true), &json!(false)));
+    assert_eq!(site(&hub, "bob", "/api/me", None)["computer"]["waiting"], 4);
+    assert_eq!(ann.must("inbox", json!({})), "No messages.");
+
+    // Neither the server nor their computer remembers anything but what is on disk.
+    hub.restart(&root);
+    let watcher = bob.hook("watch", json!({ "session_id": "s1" }));
+    assert_eq!(watcher.wait_with_output().unwrap().status.code(), Some(2));
+    // Together they woke the chat once.
+    let mut again = bob.hook("watch", json!({ "session_id": "s1" }));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(again.try_wait().unwrap().is_none(), "woken twice for one batch");
+    bob.hook("end", json!({ "session_id": "s1" })).wait().unwrap();
+    again.wait().unwrap();
+
+    // In order, once, and the file is still there to fetch.
+    let inbox = bob.must("inbox", json!({}));
+    let texts: Vec<String> = letters(&inbox).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts, ["one", "two", "three", ""]);
+    let msgs: Value = serde_json::from_str(inbox.split_once('\n').unwrap().1).unwrap();
+    let got: Value = serde_json::from_str(&bob.must("get_file", json!({ "id": msgs[3]["file"]["id"] }))).unwrap();
+    assert_eq!(std::fs::read_to_string(got["path"].as_str().unwrap()).unwrap(), "from ann");
+    assert_eq!(bob.must("inbox", json!({})), "No messages.");
+
+    // The sender hears once.
+    assert_eq!(ann.must("inbox", json!({})).matches("has now reached bob").count(), 4);
+    assert_eq!(ann.must("inbox", json!({})), "No messages.");
+
+    // If the server never learned that a message arrived it sends it again, and the computer ignores it.
+    let left = || {
+        let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
+        db.query_row("SELECT COUNT(*) FROM waiting WHERE state<>'arrived'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(left(), 0);
+    let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
+    db.execute("INSERT INTO waiting(message,name,state) SELECT id,'bob','waiting' FROM messages", []).unwrap();
+    bob.stop();
+    bob.must("who", json!({}));
+    let start = Instant::now();
+    while left() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(bob.must("inbox", json!({})), "No messages.");
+
+    drop((ann, bob, hub));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Connects as a person's computer, to answer the server by hand.
+struct Link(tokio_tungstenite::tungstenite::WebSocket<tokio_tungstenite::tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>);
+
+impl Link {
+    fn open(hub: &Hub, home: &Path) -> Link {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, connect, stream::MaybeTlsStream};
+        let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+        let mut req = format!("{}/api/ws", hub.url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {}", config["token"].as_str().unwrap()).parse().unwrap());
+        let (sock, _) = connect(req).unwrap();
+        if let MaybeTlsStream::Plain(s) = sock.get_ref() {
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        }
+        Link(sock)
+    }
+
+    fn message(&mut self) -> (i64, String) {
+        loop {
+            let frame = self.0.read().unwrap();
+            let v: Value = frame.to_text().ok().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
+            if let Some(id) = v["msg"]["id"].as_i64() {
+                return (id, v["msg"]["text"].as_str().unwrap().into());
+            }
+        }
+    }
+
+    fn say(&mut self, v: Value) {
+        self.0.send(v.to_string().into()).unwrap();
+    }
+}
+
+#[test]
+fn an_unconfirmed_message_comes_again_and_holds_up_only_its_sender() {
+    let root = std::env::temp_dir().join(format!("crosstalk-confirm-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    let mut cat = Friend::join(&root, &hub, "cat");
+    // Running first, so that stopping it is the last word.
+    cat.must("who", json!({}));
+    ann.until("online", "cat", true);
+    cat.mcp.kill().unwrap();
+    cat.stop();
+    ann.until("online", "cat", false);
+    let mut link = Link::open(&hub, &cat.home);
+    let send = |f: &mut Friend, text: &str| f.send_rpc("tools/call", json!({ "name": "send", "arguments": { "to": "cat", "text": text } }));
+    let answer = |f: &mut Friend| f.read()["result"]["content"][0]["text"].as_str().unwrap().to_string();
+
+    // An older version says nothing when it has no space. Others still get through.
+    send(&mut ann, "a1");
+    let a1 = link.message();
+    assert_eq!(a1.1, "a1");
+    assert!(answer(&mut ann).contains("\"waiting\":[\"cat\"]"));
+    send(&mut bob, "b1");
+    let b1 = link.message();
+    assert_eq!(b1.1, "b1");
+    link.say(json!({ "ack": b1.0 }));
+    assert!(answer(&mut bob).contains("\"delivered\":[\"cat\"]"));
+
+    // The connection is lost before a1 was confirmed: it comes again, ahead of what ann sent later.
+    send(&mut ann, "a2");
+    drop(link);
+    ann.read();
+    let mut link = Link::open(&hub, &cat.home);
+    assert_eq!(link.message(), a1);
+    link.say(json!({ "ack": a1.0 }));
+    let a2 = link.message();
+    assert_eq!(a2.1, "a2");
+    link.say(json!({ "ack": a2.0 }));
+
+    // No space: the sender is told at once, and it is tried again as soon as something is read.
+    link.say(json!({ "unread": { "": 5 } }));
+    let start = Instant::now();
+    send(&mut ann, "a3");
+    let a3 = link.message();
+    link.say(json!({ "full": a3.0 }));
+    assert!(answer(&mut ann).contains("\"waiting\":[\"cat\"]"));
+    link.say(json!({ "unread": { "": 1 } }));
+    assert_eq!(link.message(), a3);
+    link.say(json!({ "ack": a3.0 }));
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+
+    // Blocking takes back what is on its way.
+    drop(link);
+    ann.until("online", "cat", false);
+    ann.must("send", json!({ "to": "cat", "text": "a4" }));
+    bob.must("send", json!({ "to": "cat", "text": "b2" }));
+    assert_eq!(computer(&hub, &cat.home, "/api/people/block", json!({ "name": "ann" }))["blocked"], true);
+    let mut link = Link::open(&hub, &cat.home);
+    assert_eq!(link.message().1, "b2");
+
+    drop((link, ann, bob, cat, hub));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
