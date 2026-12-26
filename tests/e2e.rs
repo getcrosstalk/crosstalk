@@ -752,6 +752,7 @@ fn stand_in(path: &Path, script: &str) {
 }
 
 /// Waits until the text is there.
+#[cfg(unix)]
 fn wait_for(what: &str, mut look: impl FnMut() -> bool) {
     let start = Instant::now();
     while !look() {
