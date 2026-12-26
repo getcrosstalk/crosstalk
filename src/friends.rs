@@ -260,6 +260,7 @@ async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Person
     }
     settle(&tx, &me, &q.name)?;
     tx.execute("DELETE FROM friend_levels WHERE (who=?1 AND whom=?2) OR (who=?2 AND whom=?1)", [&me, &q.name])?;
+    waiting::part(&tx, &me, &q.name, false)?;
     // Their old copy of this person's link must not make them friends again by itself.
     tx.execute("INSERT INTO requests(who,whom,ts,state) VALUES(?1,?2,?3,'removed')", params![q.name, me, now()])?;
     tx.commit()?;

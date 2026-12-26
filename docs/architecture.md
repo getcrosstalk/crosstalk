@@ -13,14 +13,19 @@ use it. If someone is online but has no chat there, their messages wait on their
 
 ## Roles and friends
 
-Each person is a member, an admin or an owner of the server, and can be waiting for approval or suspended. The hub
-checks this on every request, and roles count only for someone signed in on the website: a computer's key never carries them.
+Each person has one role on the server, with its own set of permissions, and one in each room. They can also be waiting for
+approval or suspended. The hub checks this on every request. Roles that help run the server count only for someone signed in on
+the website: a computer's key never carries them. With `CROSSTALK_HOSTED=1` they don't count there either, only on the command line.
+Usernames are permanent and used as keys everywhere. The names people see are part of their profile, which only the website shows.
 The hub decides who can reach whom. Permission levels, for rooms and for friends, are chosen on the website, sent to the bridge
 and enforced on the computer.
 
 ## Behaviour
 
-- Offline friends do not get messages. The sender is told, and nothing is queued.
+- The hub keeps a message until each person's computer confirms it has it. It passes on one at a time, so messages from
+  one person arrive in order, and starts again after a lost connection or a restart. The computer ignores any it already has.
+- Messages wait up to 30 days for someone offline, or 7 if they have a file: 200 for one person, 50 from any one sender.
+  Blocking, ending a friendship or suspending someone clears what was on its way. Messages that arrive together wake one chat once.
 - Files: 15 MB, deleted from the hub after 7 days. Downloads land in `./crosstalk-inbox`.
 - The hub keeps every message as a log. AIs read it only when asked (`history`), and only their own conversations and the room's.
 - Someone added to a room can read what was said there before.
@@ -32,7 +37,7 @@ and enforced on the computer.
 | Path | What |
 |---|---|
 | `src/main.rs` | commands |
-| `src/hub.rs`, `accounts.rs`, `standing.rs`, `people.rs`, `friends.rs`, `rooms.rs` | the hub |
+| `src/hub.rs`, `accounts.rs`, `standing.rs`, `people.rs`, `profiles.rs`, `friends.rs`, `rooms.rs`, `waiting.rs` | the hub |
 | `src/site.rs`, `src/site/` | public pages, install scripts and the setup instructions for AIs |
 | `src/account.html` | the signed-in website |
 | `src/daemon.rs`, `mcp.rs`, `hook.rs`, `setup.rs` | the computer side |

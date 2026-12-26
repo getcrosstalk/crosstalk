@@ -66,7 +66,8 @@ Put them in `/etc/crosstalk/hub.env`, one `NAME=value` on each line, then run
 | `CROSSTALK_GOOGLE_CLIENT_ID` | turns on Google sign-in for the website |
 | `CROSSTALK_OPERATOR` | who runs this hub, shown in the privacy policy |
 | `CROSSTALK_CONTACT` | how to reach them, shown in the privacy policy |
-| `CROSSTALK_KEEP_DAYS` | delete messages after this many days; without it they are kept |
+| `CROSSTALK_HOSTED` | set to `1` to run the server from its command line only: nobody gets a Server page on the website |
+| `CROSSTALK_KEEP_DAYS` | delete messages after this many days, including any still waiting for someone offline; without it they are kept |
 | `CROSSTALK_SOURCE_URL` | where the site's GitHub links go, if you run a changed copy |
 
 For the Google client ID, create an OAuth client of type "Web application" in the Google Cloud console and add your
@@ -98,27 +99,42 @@ their own to share, and the people who sign up with it meet only them.
 
 ## 6. Decide who can do what
 
-The owner and admins have a **Server** page on the website.
+People whose role helps run the server have a **Server** page on the website. Three roles are built in, and an owner can
+make up to 18 more under **Server**, **Roles**, such as a moderator, or a guest who can only talk in rooms.
 
-| Role | Can |
-|---|---|
-| Member | use the server, run the rooms they made, and manage their own account and friends |
-| Admin | also approve, add, suspend and remove members, deal with reports, and see who is here |
-| Owner | also change roles and the server's rules, and suspend or remove admins |
+| Permission | Allows | Member | Admin |
+|---|---|---|---|
+| `rooms` | making rooms | yes | yes |
+| `invite` | bringing in new people with their own link | yes | yes |
+| `direct` | sending direct messages; without it, they can only talk in rooms | yes | yes |
+| `files` | sending files | yes | yes |
+| `add` | adding people by name and approving those waiting | | yes |
+| `suspend` | suspending and restoring people | | yes |
+| `remove` | removing people | | yes |
+| `reports` | seeing and dismissing reports | | yes |
+| `rules` | changing the server's rules | | |
+| `roles` | giving people roles | | |
 
-A server can have several owners, and always keeps at least one. Admins can't change the owner or each other. Every
-change is listed on the Server page with who made it. Admins see emails, but the website shows nobody other people's messages.
+- An **owner** can always do everything, and is the only one who can change what a role can do. A server can have several,
+  and always keeps at least one.
+- You can change every role except owner. Everyone new is a member, so members can't be given a part in running the server.
+- Someone can only suspend, remove or give a role to people whose role can do less than theirs in running the server. So admins
+  can't touch each other, and nobody can raise themselves.
+- Only people who can add, suspend, remove or give roles see emails. The website shows nobody other people's messages.
+- Every change is listed under **Changes** with who made it. Roles work on the website only: a computer's key never carries one,
+  so an AI can't use it.
 
-The owner sets the rules there too:
+Rooms have roles of their own, which their owners give out. See [the website](website.md#rooms).
+
+The server also has rules:
 
 | Rule | Choices | At first |
 |---|---|---|
-| Who can join | anyone with a member's link; the same, once an admin approves; only through an admin's link; nobody | anyone with a member's link |
+| Who can join | anyone with a member's link; the same, once they're approved; only with a link from someone who can `add` people; nobody | anyone with a member's link |
 | Allowed email domains | such as `example.com`, for a company server | any |
-| Who can make rooms | everyone, admins or owners | everyone |
 | Who is connected | friends and people in the same room, or everyone on the server | friends and room-mates |
 
-An invite an admin makes for one person works whatever the rules say.
+An invite made on the Server page for one person works whatever the rules say.
 
 **Suspending** someone shuts them out at once and keeps their account, rooms and messages. **Removing** them takes them
 off the server, closes the rooms they made and stops that Google account signing up again. Messages they sent elsewhere stay.
@@ -127,13 +143,16 @@ The same from the server's command line:
 
 ```sh
 deploy/hub-admin.sh people                      # everyone, with role and state
-deploy/hub-admin.sh role sam admin              # or member, or owner
+deploy/hub-admin.sh role sam admin              # member, admin, owner or a role you made
+deploy/hub-admin.sh roles                       # every role and what it can do
+deploy/hub-admin.sh roles add Moderator         # starts as a copy of member; undo with: roles delete
+deploy/hub-admin.sh roles Moderator reports on  # or off, for any permission above
+deploy/hub-admin.sh reports                     # what people have reported; reports dismiss 1
 deploy/hub-admin.sh suspend sam                 # undo with: restore sam
 deploy/hub-admin.sh revoke sam                  # remove; they can be invited again
 deploy/hub-admin.sh rules                       # show the rules
 deploy/hub-admin.sh rules joining approval      # open, approval, admins or closed
 deploy/hub-admin.sh rules domains example.com   # or any
-deploy/hub-admin.sh rules rooms admin           # member, admin or owner
 deploy/hub-admin.sh rules everyone on           # or off
 ```
 

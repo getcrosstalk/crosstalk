@@ -27,6 +27,10 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 const INBOX_CAP: usize = 400;
 const INBOX_PER_SENDER: usize = 60;
+/// How many messages it remembers having, so one sent again isn't shown twice.
+const REMEMBERED: usize = 1000;
+/// How long to hold a wake while more messages are on their way.
+const SETTLE: Duration = Duration::from_secs(3);
 const WAKES_PER_10_MIN: usize = 20;
 const SENDS_PER_10_MIN: usize = 40;
 /// Marks a message that should reach a busy agent. Travels in the text, so the hub needs no change.
@@ -57,6 +61,12 @@ struct Inbox {
     /// Choices made on the website, by room name.
     seats: HashMap<String, Seat>,
     friends: Friends,
+    /// The latest messages received, read or not.
+    had: VecDeque<String>,
+    /// Set while the hub is passing on messages that waited, so together they wake one chat once.
+    settling: Option<Instant>,
+    /// How many of those have come so far.
+    batch: usize,
     /// The last state sent to the hub.
     reported: String,
     wakes: VecDeque<Instant>,
@@ -83,6 +93,11 @@ struct Open {
 const BUSY_FOR: Duration = Duration::from_secs(15 * 60);
 
 impl Inbox {
+    /// How much longer to wait for the rest of a batch.
+    fn settling(&self) -> Option<Duration> {
+        self.settling.and_then(|t| SETTLE.checked_sub(t.elapsed())).filter(|d| !d.is_zero())
+    }
+
     fn saw(&mut self, session: &str, folder: &str) {
         match self.sessions.iter_mut().find(|s| s.session == session) {
             Some(s) => s.seen = Instant::now(),
@@ -163,6 +178,10 @@ fn friends_path() -> PathBuf {
     home().join("friends.json")
 }
 
+fn had_path() -> PathBuf {
+    home().join("received.json")
+}
+
 fn inbox_path() -> PathBuf {
     home().join("inbox.json")
 }
@@ -193,6 +212,9 @@ pub async fn run() -> Result<()> {
     let mut inbox = Inbox::default();
     if let Ok(raw) = std::fs::read(inbox_path()) {
         inbox.items = serde_json::from_slice(&raw).unwrap_or_default();
+    }
+    if let Ok(raw) = std::fs::read(had_path()) {
+        inbox.had = serde_json::from_slice(&raw).unwrap_or_default();
     }
     if let Ok(raw) = std::fs::read(seats_path()) {
         inbox.seats = serde_json::from_slice(&raw).unwrap_or_default();
@@ -332,11 +354,10 @@ async fn connect(b: &App) -> Result<()> {
                         }
                         if let Ok(msg) = serde_json::from_value::<Msg>(v["msg"].clone()) {
                             let id = msg.id;
-                            // Acknowledge only once it is safely on disk. A refused
-                            // message is reported to its sender as dropped.
-                            if receive(b, msg)? {
-                                sink.send(Message::Text(json!({ "ack": id }).to_string().into())).await?;
-                            }
+                            // Acknowledge only once it is safely on disk. The hub keeps
+                            // one there is no space for and offers it again later.
+                            let answer = if receive(b, msg, v["more"] == true)? { "ack" } else { "full" };
+                            sink.send(Message::Text(json!({ answer: id }).to_string().into())).await?;
                         }
                     }
                     Message::Close(_) => return Ok(()),
@@ -352,23 +373,55 @@ fn persist(inbox: &Inbox) -> Result<()> {
 }
 
 /// False if there is no room, so one sender cannot push out other people's messages.
-fn receive(b: &App, msg: Msg) -> Result<bool> {
+/// With `more`, others follow at once.
+fn receive(b: &App, msg: Msg, more: bool) -> Result<bool> {
     // Never trust a name that could smuggle text into a wake notice.
     if !valid_name(&msg.from) {
         bail!("hub sent an invalid sender name");
     }
     let from = msg.from.clone();
+    // The time too, in case the hub's numbering ever starts again.
+    let key = format!("{} {} {from}", msg.id, msg.ts);
+    let batch;
     {
         let mut inbox = b.inbox.lock().unwrap();
+        // The hub sends a message again if it never heard that it arrived.
+        if inbox.had.contains(&key) || inbox.items.iter().any(|x| x.msg.id == msg.id && x.msg.ts == msg.ts && x.msg.from == from) {
+            return Ok(true);
+        }
         if inbox.items.len() >= INBOX_CAP || inbox.items.iter().filter(|x| x.msg.from == from).count() >= INBOX_PER_SENDER {
+            // Nothing more comes for now, so what did come can wake a chat.
+            inbox.settling = None;
+            let batch = std::mem::take(&mut inbox.batch);
+            drop(inbox);
+            b.changed.send_modify(|v| *v += 1);
+            if batch > 0 {
+                notify(&format!("{batch} messages arrived"));
+            }
             return Ok(false);
         }
         inbox.items.push_back(Item { msg, announced: HashSet::new(), interrupted: HashSet::new() });
         persist(&inbox)?;
+        // After the message itself, so stopping in between can't lose it.
+        inbox.had.push_back(key);
+        while inbox.had.len() > REMEMBERED {
+            inbox.had.pop_front();
+        }
+        write_private(&had_path(), &serde_json::to_vec(&inbox.had)?)?;
+        inbox.settling = more.then(Instant::now);
+        inbox.batch += 1;
+        batch = inbox.batch;
+        if !more {
+            inbox.batch = 0;
+        }
         report(b, &mut inbox);
     }
     b.changed.send_modify(|v| *v += 1);
-    notify(&format!("Message from {from}"));
+    match batch {
+        _ if more => {}
+        1 => notify(&format!("Message from {from}")),
+        n => notify(&format!("{n} messages arrived")),
+    }
     Ok(true)
 }
 
@@ -519,7 +572,7 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
         !is_room && (room.is_none() || members.as_ref().and_then(Value::as_array).is_some_and(|m| m.contains(&p["name"])))
     });
     Ok(Json(match room {
-        Some(room) => json!({ "you": b.cfg.name, "room": room, "people": people }),
+        Some(room) => json!({ "you": b.cfg.name, "room": room, "your_role": here.map(|r| r["your_role"].clone()), "people": people }),
         None => json!({ "you": b.cfg.name, "people": people, "rooms_without_a_chat": waiting,
             "friend_requests": requests }),
     }))
@@ -718,13 +771,27 @@ impl Drop for Presence {
     }
 }
 
+/// What became of messages this chat sent to people who were offline. Told once, and only a nicety.
+async fn news(b: &Bridge, session: &str) -> Value {
+    let room = room_of(&b.inbox.lock().unwrap().seats, session).map(str::to_string);
+    let req = b.http.post(format!("{}/api/news", b.cfg.hub)).timeout(Duration::from_secs(3)).json(&json!({ "room": room }));
+    hub_json(req, &b.cfg.token).await.unwrap_or(Value::Null)
+}
+
 /// Reads and removes unread messages, optionally waiting for the first one.
 async fn take(State(b): State<App>, h: HeaderMap, Json(q): Json<Take>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
     let mut changed = b.changed.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(600));
+    // Asked for before any message is taken out, so giving up on this can't lose one.
+    let mut told = if q.wait == 0 { news(&b, &q.session).await } else { Value::Null };
     let _present = (q.wait > 0).then(|| Presence::waiting(&b, &q.session));
     loop {
+        let settling = if q.wait > 0 { b.inbox.lock().unwrap().settling() } else { None };
+        if let Some(rest) = settling {
+            tokio::time::sleep(rest.min(Duration::from_millis(100))).await;
+            continue;
+        }
         let held = {
             let mut i = b.inbox.lock().unwrap();
             let Inbox { items, seats, friends, .. } = &mut *i;
@@ -736,13 +803,16 @@ async fn take(State(b): State<App>, h: HeaderMap, Json(q): Json<Take>) -> Result
                 persist(&i)?;
                 report(&b, &mut i);
                 let msgs: Vec<Msg> = mine.into_iter().map(|x| x.msg).collect();
-                return Ok(Json(json!({ "messages": msgs, "level": level })));
+                return Ok(Json(json!({ "messages": msgs, "level": level, "news": told })));
             }
             // A room's session is not told about anything outside its room.
             if room_of(&i.seats, &q.session).is_some() { 0 } else { i.items.len() }
         };
         if tokio::time::timeout_at(deadline, changed.changed()).await.is_err() {
-            return Ok(Json(json!({ "messages": [], "level": Safeguard::Full, "held": held })));
+            if q.wait > 0 {
+                told = news(&b, &q.session).await;
+            }
+            return Ok(Json(json!({ "messages": [], "level": Safeguard::Full, "held": held, "news": told })));
         }
     }
 }
@@ -812,9 +882,10 @@ async fn watch_route(State(b): State<App>, h: HeaderMap, Json(q): Json<Watch>) -
             let turn = turn && !i.waiting.iter().any(|(_, s)| room_of(&i.seats, s) == room.as_deref());
             i.wakes.retain(|t| t.elapsed() < Duration::from_secs(600));
             let limited = i.wakes.len() >= WAKES_PER_10_MIN;
+            let settling = i.settling();
             let for_me = |m: &Msg| m.to.strip_prefix('#') == room.as_deref();
             let news = turn && i.items.iter().any(|x| for_me(&x.msg) && !x.announced.contains(&q.session));
-            if news && !limited {
+            if news && !limited && settling.is_none() {
                 let mut senders: Vec<String> = Vec::new();
                 for item in i.items.iter_mut() {
                     if !for_me(&item.msg) {
@@ -828,7 +899,8 @@ async fn watch_route(State(b): State<App>, h: HeaderMap, Json(q): Json<Watch>) -
                 persist(&i)?;
                 return Ok(Json(json!({ "senders": senders })));
             }
-            limited.then(|| i.wakes.front().map(|t| Duration::from_secs(600).saturating_sub(t.elapsed()))).flatten()
+            let limit = limited.then(|| i.wakes.front().map(|t| Duration::from_secs(600).saturating_sub(t.elapsed()))).flatten();
+            limit.max(settling)
         };
         let wake_at = wait_for_limit.map(|d| tokio::time::Instant::now() + d).unwrap_or(deadline).min(deadline);
         let timed_out = tokio::time::timeout_at(wake_at, changed.changed()).await.is_err();
