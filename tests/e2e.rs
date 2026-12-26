@@ -22,7 +22,7 @@ fn clean<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
     for name in ["CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT", "CROSSTALK_BACKGROUND"] {
         c.env_remove(name);
     }
-    c.env("CROSSTALK_NO_NOTIFY", "1").env("HOME", home.join("user")).env("CROSSTALK_AI_PATH", home.join("ai"))
+    c.env("CROSSTALK_NO_NOTIFY", "1").env("CROSSTALK_NO_BROWSER", "1").env("HOME", home.join("user")).env("CROSSTALK_AI_PATH", home.join("ai"))
 }
 
 fn ok(out: Output) -> String {
@@ -1978,12 +1978,99 @@ fn public_pages_and_install_files_are_served() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What the page a waiting computer opened holds: its port, the hash of its secret, and its word.
+fn waiting_page(home: &Path) -> (String, String, String, String) {
+    let start = Instant::now();
+    loop {
+        if let Some(page) = std::fs::read(home.join("signin.json")).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) {
+            let link = page["link"].as_str().unwrap().to_string();
+            let part = |i: usize| link.split("#connect.").nth(1).unwrap().split('.').nth(i).unwrap().to_string();
+            return (part(0), part(1), part(2), link.clone());
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no page is waiting");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn curl(args: &[&str]) -> String {
+    String::from_utf8(Command::new("curl").arg("-si").args(args).output().unwrap().stdout).unwrap()
+}
+
+#[test]
+fn a_computer_joins_through_the_browser_and_only_that_computer() {
+    let root = std::env::temp_dir().join(format!("crosstalk-signin-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let _ann = Friend::join(&root, &hub, "ann");
+    sign_in(&hub, "ann");
+    let home = root.join("new-computer");
+    let mut listener = command(&home).args(["signin", &hub.url, "0123456789abcdef"]).spawn().unwrap();
+    let (port, proof, word, link) = waiting_page(&home);
+    assert!(link.starts_with(&format!("{}/account#connect.", hub.url)) && link.ends_with(".0123456789abcdef"), "{link}");
+
+    let made = site(&hub, "ann", "/api/me/connect", Some(json!({ "proof": proof })));
+    let code = made["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+    // Without the secret the code is worth nothing, and trying it doesn't use it up.
+    let thief = command(&root.join("thief")).args(["join", &format!("{}/join#{code}", hub.url)]).output().unwrap();
+    assert!(!thief.status.success() && !root.join("thief/config.json").exists());
+    let at = |code: &str, word: &str| format!("http://127.0.0.1:{port}/?code={code}&state={word}");
+    // Another website can send a browser here, but doesn't know the word or can't use the name.
+    assert!(curl(&[&at(&code, "wrong")]).contains(" 403 "));
+    assert!(curl(&["-H", "Host: evil.test", &at(&code, &word)]).contains(" 403 "));
+    assert!(curl(&[&at("0000", &word)]).contains(" 502 ") && !home.join("config.json").exists());
+    let back = curl(&[&at(&code, &word)]);
+    assert!(back.contains(" 303 ") && back.contains(&format!("{}/account#connected", hub.url)), "{back}");
+    let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+    assert_eq!((&config["name"], &config["hub"]), (&json!("ann"), &json!(hub.url)));
+    assert!(listener.wait().unwrap().success() && !home.join("signin.json").exists());
+
+    let bad = site(&hub, "ann", "/api/me/connect", Some(json!({ "proof": "short" })));
+    assert!(bad["error"].as_str().unwrap().contains("damaged"));
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn every_copy_carries_its_licence() {
     let text = ok(command(&std::env::temp_dir()).arg("licence").output().unwrap());
     for part in ["\nRequired Notice: Copyright", "\nLicensor Line of Business: ", "# PolyForm Shield License 1.0.0", "\nRequired Notice: Crosstalk is licensed by ", "Additional permission", "- anyhow "] {
         assert!(format!("\n{text}").contains(part), "{part} is missing");
     }
+}
+
+// On a Mac for the same reason as the next one.
+#[cfg(target_os = "macos")]
+#[test]
+fn up_waits_for_the_browser_without_an_invite() {
+    let root = std::env::temp_dir().join(format!("crosstalk-new-{}", std::process::id()));
+    let (home, user) = (root.join("ann"), root.join("user"));
+    std::fs::create_dir_all(&user).unwrap();
+    let up = |hub: &str| {
+        let mut c = command(&home);
+        c.env("HOME", &user).current_dir(&user).args(["up", hub]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.spawn().unwrap().wait_with_output().unwrap()
+    };
+    // A server where nobody can sign in says so before anything is changed.
+    let closed = Hub::with(&root.join("closed"), "", "");
+    let refused = up(&closed.url);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("needs an invite") && !user.join(".claude.json").exists());
+
+    let hub = Hub::start(&root);
+    let ann = Friend::join(&root.join("before"), &hub, "ann");
+    sign_in(&hub, "ann");
+    let out = std::thread::scope(|s| {
+        let running = s.spawn(|| up(&hub.url));
+        let (port, proof, word, _) = waiting_page(&home);
+        let made = site(&hub, "ann", "/api/me/connect", Some(json!({ "proof": proof })));
+        let code = made["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+        assert!(curl(&[&format!("http://127.0.0.1:{port}/?code={code}&state={word}")]).contains(" 303 "));
+        ok(running.join().unwrap())
+    });
+    assert!(out.contains("Signed in as ann.") && out.contains("NEXT, FOR THE USER"), "{out}");
+    assert!(std::fs::read_to_string(user.join(".claude.json")).unwrap().contains("crosstalk"));
+    ok(command(&home).env("HOME", &user).arg("uninstall").output().unwrap());
+    drop((ann, hub, closed));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // Only on a Mac, where a separate CROSSTALK_HOME gets its own login item. Elsewhere this would

@@ -3,6 +3,14 @@
 What changed in each version of Crosstalk, newest first. `crosstalk --version` prints yours. From 0.9.0 on, Crosstalk updates
 itself. Before that, run the [installer](https://getcrosstalk.app/install) again; it keeps your settings.
 
+## 0.9.1
+
+- **One prompt sets everything up, with or without an account.** Copy it from the website and paste it to your AI. It installs Crosstalk,
+  then your browser opens so you can sign in or make your account, and the computer connects by itself.
+- `crosstalk up https://getcrosstalk.app` does the same by hand. Nothing private is copied, and only the computer that opened the
+  page can use what comes back.
+- For a computer without a browser, Settings on the website has a prompt with an invite in it, as before.
+
 ## 0.9.0
 
 Your AI answers without a chat open, works in every folder, and keeps itself up to date.

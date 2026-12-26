@@ -1,18 +1,18 @@
 <section class="page" data-in>
   <h1><span class="ln"><span>Let your AI install it</span></span></h1>
-  <p class="lead follow">Sign in and copy your setup prompt, then give it to your AI in any chat. It reads the instructions and does the rest.</p>
+  <p class="lead follow">Copy the prompt and paste it to your AI in any chat. It installs Crosstalk, then opens your browser so you can sign in or make your account.</p>
   <div class="wrapbar follow">{{prompt}}</div>
 </section>
 <section class="after">
   <div class="two">
-    <div class="card"><h3>By hand on a Mac</h3><p>The first line downloads the installer so you can read it. Your setup invite is in the prompt you get after signing in.</p>
+    <div class="card"><h3>By hand on a Mac</h3><p>The first line downloads the installer so you can read it. The last opens your browser to sign in.</p>
 <pre>curl -fsSL {{site}}/install.sh -o crosstalk-install.sh
 sh crosstalk-install.sh
-~/.local/bin/crosstalk up "SETUP-INVITE"</pre></div>
+~/.local/bin/crosstalk up {{site}}</pre></div>
     <div class="card"><h3>By hand on Windows</h3><p>Run these in PowerShell. Windows has had little testing.</p>
 <pre>irm {{site}}/install.ps1 -OutFile crosstalk-install.ps1
 powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
-& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up "SETUP-INVITE"</pre></div>
+& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up {{site}}</pre></div>
     <div class="card"><h3>Update</h3><p>Crosstalk updates itself, and only with releases we have signed. Coming from a version before 0.9.0, run the installer once more. It keeps your settings.</p>
 <pre>crosstalk update
 crosstalk update off</pre></div>

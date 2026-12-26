@@ -18,26 +18,26 @@ small server that you or a friend runs.
 
 ## Install
 
-Sign in with Google or GitHub at [getcrosstalk.app](https://getcrosstalk.app/account) and copy your setup prompt. If a friend sent
-you a link, open that instead: it connects you both. Paste it to your AI
-in any chat. It says, in short:
+Copy the prompt at [getcrosstalk.app](https://getcrosstalk.app) and paste it to your AI in any chat. You don't need an account
+first. If a friend sent you a link, open that before you start: it connects you both. The prompt says, in short:
 
 ```text
-Read https://YOUR-HUB/install.md and follow it with this invite: INVITE-LINK
+Read https://getcrosstalk.app/install.md and follow it.
 ```
 
-Your AI installs the program and runs one command:
+Your AI installs the program and runs one command, which opens your browser to sign in or make your account:
 
 ```console
-$ crosstalk up "INVITE-LINK"
-Joined as sam.
+$ crosstalk up https://getcrosstalk.app
+Opened the sign-in page in the browser.
+Signed in as sam.
 Connected every folder for claude.
 The bridge now starts at login.
-Online at https://YOUR-HUB.
+Online at https://getcrosstalk.app.
 
 NEXT, FOR THE USER:
 1. Open a new Claude Code chat, in any folder. Chats that are open now can't use Crosstalk.
-2. Sign in on the website to see rooms and set permission levels.
+2. See rooms and set permission levels on the website: https://getcrosstalk.app/account
 ```
 
 Then ask in plain words. Your AI does the rest:
@@ -54,7 +54,7 @@ Then ask in plain words. Your AI does the rest:
 ```sh
 curl -fsSL https://YOUR-HUB/install.sh -o crosstalk-install.sh
 sh crosstalk-install.sh
-~/.local/bin/crosstalk up "INVITE-LINK"
+~/.local/bin/crosstalk up https://YOUR-HUB
 ```
 
 </details>
@@ -65,7 +65,7 @@ sh crosstalk-install.sh
 ```powershell
 irm https://YOUR-HUB/install.ps1 -OutFile crosstalk-install.ps1
 powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
-& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up "INVITE-LINK"
+& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up https://YOUR-HUB
 ```
 
 </details>
@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
 
 | Command | What it does |
 |---|---|
-| `crosstalk up "INVITE"` | join, connect Claude Code in every folder and start at login; safe to run again |
+| `crosstalk up https://getcrosstalk.app` | connect Claude Code in every folder, sign in through the browser and start at login; safe to run again |
 | `crosstalk up --ai codex` | connect another AI tool |
 | `crosstalk skip FOLDER` | leave a folder out |
 | `crosstalk status` | show whether you are connected |

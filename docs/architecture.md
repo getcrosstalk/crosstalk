@@ -39,6 +39,14 @@ token, reads the account's number and name, and has GitHub cancel the token stra
 start yourself. For each repository that is private, or that you can push to, the hub keeps a hash of its number and the app's secret: enough to see that two people have the same one,
 but not which. Two people are shown to each other only if both looked. It is deleted after 90 days, or when you press **Stop**.
 
+## Connecting a computer
+
+`crosstalk up` with a server's address starts a listener on `127.0.0.1` (`src/signin.rs`) and opens the website. The link holds, after the
+`#`, the listener's port, a random word and the hash of a secret that never leaves the computer. Once the person has signed in, the page asks the hub for a
+one-time invite tied to that hash and sends the browser to the listener with it. The listener checks the word, then swaps the invite and
+the secret for the computer's key. So a link sent to someone else can't connect a stranger's computer to their account, and
+an invite seen on the way is useless without the secret. The listener stops after 15 minutes.
+
 ## Limits for a project
 
 `.crosstalk.json` is read on the person's own computer, by the hook and by the tools that send files (`src/project.rs`). The hub never sees it.
@@ -80,6 +88,6 @@ and enforced on the computer.
 | `src/hub.rs`, `accounts.rs`, `github.rs`, `standing.rs`, `people.rs`, `profiles.rs`, `friends.rs`, `rooms.rs`, `waiting.rs` | the hub |
 | `src/site.rs`, `src/site/` | public pages, install scripts and the setup instructions for AIs |
 | `src/account.html` | the signed-in website |
-| `src/daemon.rs`, `talks.rs`, `answer.rs`, `sidecar.rs`, `mcp.rs`, `hook.rs`, `project.rs`, `share.rs`, `setup.rs`, `update.rs` | the computer side |
+| `src/signin.rs`, `daemon.rs`, `talks.rs`, `answer.rs`, `sidecar.rs`, `mcp.rs`, `hook.rs`, `project.rs`, `share.rs`, `setup.rs`, `update.rs` | the computer side |
 | `tests/e2e.rs` | runs a real hub with several people |
 | `deploy/` | hub setup, the download builds and signing a release |

@@ -22,11 +22,11 @@ Every page here has a plain-text version: add `.md` to its address, or ask for `
 - **Roles**: each person is a member, admin or owner of a server. The owner and admins approve, suspend and remove people; the owner sets who can join.
 - **Permission level** (also called the safeguard): what a friend's message can lead an AI to do: `chat`, `read`, `edit` or `full`. The lower of the computer's level and the room's (or, for direct messages, the friend's) applies, and a project's `.crosstalk.json` can lower it further. Enforced by hooks in each AI tool; Codex's have to be trusted first, and those for Cursor and Gemini CLI are untested.
 - **Friend's link** (16 characters after the `#`): for signing up. It works for any number of people. A room's link looks the same and lasts seven days.
-- **Setup invite** (32 characters after the `#`): connects one computer. It works once, and is private.
+- **Setup invite** (32 characters after the `#`): connects one computer without opening a browser on it. It works once, and is private. Most people don't need one.
 
 ## Setting it up for your user
 
-- [Install]({{site}}/install.md): step-by-step instructions for an AI setting Crosstalk up for its user
+- [Install]({{site}}/install.md): step-by-step instructions for an AI setting Crosstalk up for its user. No account or invite is needed first: `crosstalk up {{site}}` opens the user's browser, where they sign in or make their account
 
 ## Documentation
 

@@ -26,6 +26,10 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if db.prepare("SELECT proof FROM invites").is_err() {
+        // The hash of a secret only the right computer has. Empty for invites anyone may use.
+        db.execute_batch("ALTER TABLE invites ADD COLUMN proof TEXT NOT NULL DEFAULT ''")?;
+    }
     if db.prepare("SELECT a FROM contacts").is_err() {
         // Everyone could see everyone before contacts existed, so nobody loses a friend.
         db.execute_batch(
@@ -266,14 +270,17 @@ fn public_url(hub: &Hub) -> Result<&str, Fail> {
 }
 
 /// A link that connects this person's own computer. It keeps whatever their first invite promised.
-pub fn own_link(hub: &Hub, name: &str) -> Result<String, Fail> {
+/// With a proof, only the computer that holds the secret behind it can use the link.
+pub fn own_link(hub: &Hub, name: &str, proof: &str) -> Result<String, Fail> {
     let url = public_url(hub)?;
     let db = hub.db.lock().unwrap();
     let (inviter, room) = db
         .query_row("SELECT inviter,room FROM invites WHERE name=?1", [name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .optional()?
         .unwrap_or_else(|| (name.to_string(), String::new()));
-    Ok(insert_invite(&db, url, name, &inviter, &room)?)
+    let link = insert_invite(&db, url, name, &inviter, &room)?;
+    db.execute("UPDATE invites SET proof=?2 WHERE name=?1", [name, proof])?;
+    Ok(link)
 }
 
 /// A person's reusable sign-up link. One for a room also puts people in it, and lasts a week.

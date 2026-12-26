@@ -20,8 +20,10 @@ allow the `crosstalk` server. If you left the folder out, run `crosstalk skip FO
 
 | It says | What to do |
 |---|---|
-| `this link is for signing up` | Open it in a browser, sign in and copy the setup prompt you get. |
-| `this invite is used, expired or wrong` | Sign in on the website and copy a new setup prompt. |
+| `WAITING FOR THE USER` | Finish signing in in the browser, then run the same command again. The page works for 15 minutes. |
+| The browser can't open an address starting `127.0.0.1` | Open the page on the computer you are setting up, not another one. If that has no browser, use **Copy prompt with invite** under Settings on the website. If it does, run the command again. |
+| `this server needs an invite` | It has no Google or GitHub sign-in. Ask an admin of it for an invite. |
+| `this invite is used, expired or wrong` | Run `crosstalk up` with the server's address, such as `https://getcrosstalk.app`. |
 | `already joined ...` | This computer belongs to another server. Leave that one first. |
 | `can't be reached yet` | Wait ten seconds, then run `crosstalk status`. |
 | `checksum does not match` | Stop, and tell whoever runs the server. |

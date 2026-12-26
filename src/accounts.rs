@@ -359,7 +359,7 @@ async fn page() -> axum::response::Html<&'static str> {
 
 async fn config(State(hub): State<App>) -> Result<Json<Value>, Fail> {
     let open = standing::rules(&hub.db.lock().unwrap())?.joining == standing::Joining::Anyone;
-    Ok(Json(json!({ "google_client_id": hub.google.client_id, "github": hub.github.on(), "open": open })))
+    Ok(Json(json!({ "google_client_id": hub.google.client_id, "github": hub.github.on(), "open": open, "connect": true })))
 }
 
 async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, Fail> {
@@ -587,9 +587,19 @@ async fn delete(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Leavin
 
 /// A link to connect the signed-in person's own computer. Joining with it
 /// replaces the token of any computer connected before.
-async fn connect(State(hub): State<App>, headers: HeaderMap, Json(_): Json<Value>) -> Result<Json<Value>, Fail> {
+/// `proof` comes from a computer waiting for this browser, and ties the invite to it. See `signin.rs`.
+#[derive(Deserialize)]
+struct Connect {
+    #[serde(default)]
+    proof: String,
+}
+
+async fn connect(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Connect>) -> Result<Json<Value>, Fail> {
     let me = signed_in(&hub, &headers)?;
-    Ok(Json(json!({ "link": people::own_link(&hub, &me.name)? })))
+    if !q.proof.is_empty() && (q.proof.len() != 64 || !q.proof.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(fail(StatusCode::BAD_REQUEST, "that setup link is damaged"));
+    }
+    Ok(Json(json!({ "link": people::own_link(&hub, &me.name, &q.proof)? })))
 }
 
 pub fn routes() -> Router<App> {

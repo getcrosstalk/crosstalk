@@ -368,6 +368,16 @@ const $ = id => document.getElementById(id);
 // An invite arrives after the #, so it never reaches the server as part of the address.
 let invite = /^#[0-9a-f]+$/.test(location.hash) ? location.hash.slice(1) : sessionStorage.getItem("invite");
 if (invite) sessionStorage.setItem("invite", invite);
+// A computer being set up opens this page with where it listens, the hash of its secret, a word it will know again, and when it stops listening.
+const COMPUTER = /^#connect\.(\d{2,5})\.([0-9a-f]{64})\.([0-9a-f]{32})\.(\d+)(?:\.([0-9a-f]{16}))?$/;
+if (COMPUTER.test(location.hash)) {
+  sessionStorage.setItem("computer", location.hash);
+  const friend = COMPUTER.exec(location.hash)[5];
+  if (friend) { invite = friend; sessionStorage.setItem("invite", friend); }
+  history.replaceState(null, "", location.pathname + location.search);
+}
+let computer = COMPUTER.exec(sessionStorage.getItem("computer") || "");
+if (computer && computer[4] * 1000 < Date.now()) { computer = null; sessionStorage.removeItem("computer"); }
 // How it went at GitHub, from the address it sends people back to.
 let came = new URLSearchParams(location.search).get("github");
 if (came) history.replaceState(null, "", location.pathname + location.hash);
@@ -888,10 +898,12 @@ function settingsPage() {
       part("Your computer", !me.joined ? "None connected." : me.computer.online ? "Connected and online." : "Connected, but offline at the moment.",
         ...(me.computer.version ? [row("Crosstalk " + me.computer.version, me.computer.updates ? "Updates itself. To stop that, run \u201ccrosstalk update off\u201d on it." : "Doesn't update itself. Your AI can run \u201ccrosstalk update\u201d for you.")] : []),
         ...(me.joined ? me.has_sign_in ? [
-          row("Move to another computer", "Copies a new setup prompt. Using it disconnects this computer.", sure("Copy prompt", "Copy it?", setup, "btn soft")),
+          row("Move to another computer", "Paste the setup prompt to your AI there. Connecting it disconnects this one.", button("Copy setup prompt", act(setup), "btn soft")),
+          row("Move to one without a browser", "For a server or a remote computer. The prompt has a private invite in it, which works once.", sure("Copy prompt with invite", "Copy it?", setupWithInvite, "btn soft")),
           row("Disconnect this computer", "Your rooms and friends are kept for the next one.", sure("Disconnect", "Disconnect it?", async () => { await api("/api/me/disconnect", {}); await refresh(); toast("Disconnected. Your rooms and friends are kept."); }, "btn soft")),
         ] : [el("p", { className: "muted", textContent: "To move to another computer, ask an admin of this server for a new invite." })]
-          : [row("Connect a computer", "Copy the setup prompt and paste it to your AI.", button("Copy setup prompt", act(setup)))])),
+          : [row("Connect a computer", "Copy the setup prompt and paste it to your AI.", button("Copy setup prompt", act(setup))),
+            ...(me.has_sign_in ? [row("One without a browser", "For a server or a remote computer. The prompt has a private invite in it, which works once.", button("Copy prompt with invite", act(setupWithInvite), "btn soft"))] : [])])),
       part("Your account", null,
         row("Sign out", "Your AI stays connected.", signOut, everywhere()),
         row("Download my data", "Your account, friends, rooms and messages, in one file.", download("btn soft", "Download")),
@@ -1182,12 +1194,33 @@ const done = () => button("Close", () => $("dialog").close(), "btn text");
 
 const updatePrompt = () => `Update Crosstalk on this computer. Read ${location.origin}/install.md and do step 1 only. Tell me what each command does before you run it, then tell me to start a new chat.`;
 
-async function setup() {
-  const { link } = await api("/api/me/connect", {}), ai = sessionStorage.getItem("ai");
+/** The same words as `prompt` in prompt.js.html. It holds nothing private: the browser that opens knows who this is. */
+const setup = () => !me.has_sign_in ? setupWithInvite() : copy(`Set up Crosstalk for me, so my AI can talk to my friends' AI.
+Read ${location.origin}/install.md and follow it. Tell me what each command does before you run it.
+My browser will open so I can sign in or make my account.`, "Copied. Paste it to your AI.");
+/** For a computer whose browser isn't this one, such as a server. */
+async function setupWithInvite() {
+  const { link } = await api("/api/me/connect", {});
   await copy(`Set up Crosstalk for me, so my AI can talk to my friends' AI.
-Read ${location.origin}/install.md and follow it. Tell me what each command does before you run it.${["claude", "codex", "antigravity", "cursor", "gemini"].includes(ai) ? "\nUse: --ai " + ai : ""}
+Read ${location.origin}/install.md and follow it. Tell me what each command does before you run it.
 Invite: ${link}
 The invite works once and is private, so don't share it or put it in a file.`, "Copied. Paste it to your AI.");
+}
+
+/** Sends the computer that opened this page what it needs to join as this person. */
+async function connectComputer() {
+  const [, port, proof, word] = computer;
+  computer = null; sessionStorage.removeItem("computer");
+  const { link } = await api("/api/me/connect", { proof });
+  location.replace(`http://127.0.0.1:${port}/?code=${link.split("#")[1]}&state=${word}`);
+}
+/** Someone who has just signed in for this needs no second question, unless it would cut off another computer. */
+function askComputer() {
+  if (!computer || me.state !== "ok") return;
+  if (fresh && !me.joined) return act(connectComputer)();
+  show(me.joined ? "Move to this computer?" : "Connect this computer?",
+    el("p", { textContent: me.joined ? `You're signed in as ${me.name}, and another computer is connected. Connecting this one disconnects that one. Your rooms and friends are kept.` : `Your AI is setting up Crosstalk here. It will connect as ${me.name}.` }),
+    el("div", { className: "foot" }, button("Connect this computer", act(connectComputer), "btn"), button("Not now", () => { computer = null; sessionStorage.removeItem("computer"); $("dialog").close(); }, "btn text")));
 }
 
 function blockPerson(name) {
@@ -1257,7 +1290,7 @@ function answersSwitch() {
   return el("div", {}, el("label", { className: "switch" }, el("span", {}, el("b", { textContent: "Let my AI answer messages" }), what), box), old);
 }
 
-let polling = false, googleHere = false;
+let polling = false, googleHere = false, fresh = false;
 async function load() {
   try { me = await api("/api/me"); }
   catch (e) { if (e.status !== 401) throw e; return signIn(); }
@@ -1267,9 +1300,12 @@ async function load() {
   if (invite || location.pathname !== "/account") history.replaceState(null, "", "/account" + (invite ? "" : location.hash));
   if (CAME[came]) { if (came === "found" || came === "none") location.hash = "friends"; toast(CAME[came], came !== "found"); }
   came = null;
+  if (location.hash === "#connected") { history.replaceState(null, "", "/account"); toast("This computer is connected. Go back to your AI."); }
   draw();
   if (onServer()) act(refresh)();
-  useInvite();
+  // With an invite waiting, joining comes first, so that the computer lands in the right rooms.
+  await useInvite();
+  askComputer();
   if (!polling) { polling = true; setTimeout(poll, 4000); }
 }
 async function poll() {
@@ -1306,7 +1342,7 @@ async function enter(path, proof, name, display) {
   $("signnote").textContent = "";
   const { choose_name, display: known } = await api(path, { ...proof, invite, name, display });
   // The link is kept: someone who already had an account is connected by it once the page loads.
-  if (!choose_name) return load();
+  if (!choose_name) { fresh = true; return load(); }
   $("why").hidden = $("google").hidden = $("github").hidden = $("joining").hidden = true;
   $("naming").hidden = false;
   $("other").hidden = !(path.includes("github") && googleHere);
@@ -1347,6 +1383,9 @@ async function signIn() {
     try { return await enter("/api/auth/github/finish", {}); } catch (e) { fail(e.message); }
   } else if (CAME[came]) { fail(CAME[came]); came = null; }
   if (!invite) $("why").textContent = open ? "New here? Signing in makes your account. You don't need an invite." : "New here? This server needs an invite link from someone who uses it.";
+  if (computer) {
+    if (!invite) { $("hello").textContent = "Sign in to connect"; $("why").textContent = "Your AI is setting up Crosstalk on this computer. Sign in and it connects by itself." + (open ? " New here? This makes your account." : " New here? This server needs an invite link from someone who uses it."); }
+  }
   if (open) $("have").textContent = "Did a friend send you a link?";
   if (github) {
     $("github").hidden = false;

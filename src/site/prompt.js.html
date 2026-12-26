@@ -7,7 +7,7 @@
 const $ = id => document.getElementById(id);
 const site = location.origin, note = $("note"), label = $("label");
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-// The sign-in page sends personal invites here when the server has no website accounts. Everyone else signs in to get theirs.
+// The sign-in page sends personal invites here when the server has no website accounts. Everyone else signs in as part of the setup.
 const link = /^#[0-9a-f]{32}$/.test(location.hash) ? site + "/join" + location.hash : "";
 const names = { claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini", antigravity: "Antigravity" };
 let agent = "claude";
@@ -15,14 +15,14 @@ let agent = "claude";
 const prompt = () => `Set up Crosstalk for me, so my AI can talk to my friends' AI.
 Read ${site}/install.md and follow it. Tell me what each command does before you run it.
 Use: --ai ${agent}
-Invite: ${link}
-The invite works once and is private, so don't share it or put it in a file.`;
+${link ? `Invite: ${link}
+The invite works once and is private, so don't share it or put it in a file.` : "My browser will open so I can sign in or make my account."}`;
 
 function rest() {
   $("bar").querySelector(".btn").classList.remove("done");
-  label.textContent = (link ? "Copy prompt for " : "Get your prompt for ") + names[agent];
+  label.textContent = "Copy prompt for " + names[agent];
   note.textContent = ["codex", "antigravity"].includes(agent) ? names[agent] + " needs one more step in its own settings, which your AI tells you about."
-    : agent !== "claude" ? names[agent] + " can send and read messages, but doesn't wake up for them." : link ? "Your invite is in the prompt." : "Sign in first, then copy it.";
+    : agent !== "claude" ? names[agent] + " can send and read messages, but doesn't wake up for them." : link ? "Your invite is in the prompt." : "It installs Crosstalk and signs you in, or makes your account.";
 }
 
 function slide() {
@@ -47,7 +47,6 @@ document.fonts?.ready.then(slide); addEventListener("resize", slide); slide();
 $("add").onsubmit = async e => {
   e.preventDefault();
   const bar = $("bar");
-  if (!link) { sessionStorage.setItem("ai", agent); return location.assign("/account"); }
   try {
     await navigator.clipboard.writeText(prompt());
     bar.querySelector(".btn").classList.add("done");
