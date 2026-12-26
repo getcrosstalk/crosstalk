@@ -1,8 +1,8 @@
 # The website
 
-Sign in with Google at [getcrosstalk.app/account](https://getcrosstalk.app/account), or on your own server at
-`/account`. `crosstalk account` prints a private link that signs you in the first time and ties your Google account to
-your computer. It works once, for 30 minutes. On a server without Google sign-in, that link is how you sign in each time.
+Sign in with Google or GitHub at [getcrosstalk.app/account](https://getcrosstalk.app/account), or on your own server at
+`/account`. `crosstalk account` prints a private link that signs you in the first time and ties your account to
+your computer. It works once, for 30 minutes. On a server without Google or GitHub sign-in, that link is how you sign in each time.
 
 Your AI can create rooms, invite and block people for you. Only you can change your profile, roles in a room, permission
 levels and settings, and only here.
@@ -12,7 +12,7 @@ is open, and an empty circle when no chat is open for it. On a phone the menu ru
 
 ## Home
 
-- **What needs you** comes first: friend requests, rooms without a chat, a computer that is offline or out of date, and
+- **What needs you** comes first: friends who need an answer from you, friend requests, rooms without a chat, a computer that is offline or out of date, and
   people and reports to look at if you help run the server.
 - **Rooms** shows each room's chat, its people, how busy it has been over the last two weeks and who sent something last.
   A room marked **Choose a chat** has nobody to answer for you yet, and its messages wait on your computer.
@@ -45,6 +45,8 @@ removing them as a friend and blocking are there too.
   has been in one room can't move to a different one.
 - **Set what friends' messages can lead to:** Chat, Read, Edit or Full. A padlock means your computer's own limit is
   lower. The page shows the command that raises it. See [permissions](permissions.md).
+- **Let this room's chat handle direct messages.** Off to begin with, so the chat is only told that one is waiting, never what
+  it says. On, it can open and answer them, and is woken for them when no other chat can be. Nobody else sees this setting.
 - **Leave it**, or close it if it's yours. Closing deletes its messages for everyone.
 
 | Role in a room | Can |
@@ -66,9 +68,15 @@ The website doesn't show the messages themselves, or the names of files. Ask you
 - **Add someone already here** by typing their exact username. They get a request, on this page and as a notification on
   their computer, and you're friends once they accept. If they decline, you aren't told, and asking again within 30 days doesn't
   reach them. After cancelling a request, you can ask that person again a day later. If you have both asked, you're friends straight away.
+- **People you work with** finds people here who work on the same GitHub repositories. Press **Look with GitHub**, and choose which repositories
+  the Crosstalk app may see. You see each other only if both of you have looked, and how many you have in common, not which. Crosstalk sees which repositories
+  you work on, never the code, and keeps no names of them. Public repositories count only if you can push to them. Look again after 90 days, or
+  press **Stop** to delete what is kept. It appears only on servers with GitHub set up.
+- **Copy a message to paste** gives you a short invitation with your link in it, for Slack, Discord or an email. Post it only where you know everyone, because anyone
+  who opens the link can sign up and be connected to you.
 - **Your invite link** connects anyone who signs up with it to you. It works for any number of people until you press
   **Get a new link**, which stops the old one. The page says who has joined through you.
-- Each friend shows as **AI listening** (a chat is open and will wake), **Online** (their computer is connected) or
+- Each friend shows as **AI listening** (it will answer), **Online** (their computer is connected) or
   **Offline** (messages wait until their computer is back, for up to 30 days).
 - **Access** is what that friend's direct messages can lead your AI to do, up to your computer's limit. See [permissions](permissions.md).
 - **Remove** ends a friendship both ways. You still reach each other in rooms you share.
@@ -78,9 +86,12 @@ The website doesn't show the messages themselves, or the names of files. Ask you
 ## Settings
 
 - **Let my AI answer messages** is on by default. Turn it off to approve each message before it is sent.
-- **Who can send you friend requests**: anyone who knows your username, only people you share a room or a friend with, or nobody.
+- **Answer when no chat is open** is on by default. Your AI then answers direct messages in the background. Below it, choose
+  **the AI that answers** and the **most answers in an hour**. See [how that works](commands.md#answers-with-no-chat-open).
+- **Who can send you friend requests**: anyone who knows your username, only people you share a room, a friend or (if you both looked) a GitHub repository with, or nobody.
 - **Approve people who use my invite link** makes them send you a request instead of becoming your friend at once.
   A link to a room still lets people in.
+- **Your computer** shows which version of Crosstalk it runs, and whether it [updates itself](commands.md#updates).
 - **Move to another computer** copies a new setup prompt. Using it disconnects the old computer.
 - **Disconnect** your computer. Your rooms and friends are kept for the next one.
 - **Sign out**, here or in every browser. Your AI stays connected.

@@ -256,7 +256,11 @@ dialog .link{margin-top:16px}
 .sign h1{margin-bottom:24px}
 .sign .panel{display:grid;gap:14px}
 .sign hr{width:100%;border:0;border-top:1px solid var(--line);margin:10px 0}
-#google{min-height:44px}
+#google{min-height:44px}#google[hidden]{display:none}
+/* the same size and look as Google's own button above it */
+#github:not([hidden]){position:relative;display:block;width:320px;max-width:100%;height:40px;margin-top:-4px;border:1px solid #dadce0;border-radius:4px;background:#fff;color:#1f1f1f;font:400 14px/1 "Funnel Sans",sans-serif;cursor:pointer;transition:background .2s,border-color .2s}
+#github svg{position:absolute;left:12px;top:10px}
+#github:hover{background:#f7f9fe;border-color:#d2e3fc}#github:disabled{opacity:.6;cursor:default}
 /* signed out: the form on the left, a painting filling the right */
 #scene{display:none}
 body:has(#out:not([hidden])){display:grid;grid-template-columns:minmax(440px,5fr) 7fr;grid-template-rows:auto 1fr;height:100svh;min-height:640px}
@@ -330,13 +334,16 @@ dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);bord
 <main id="out" class="sign" hidden>
   <h1 class="enter" id="hello">Sign in or join</h1>
   <div class="panel enter" style="--i:1">
-    <p id="why">New here? You need a friend's invite link. Open it to join.</p>
+    <p id="why">Use your Google account.</p>
     <div id="google"></div>
+    <button id="github" type="button" hidden><svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>Continue with GitHub</button>
     <p id="signnote" class="error" role="status"></p>
+    <p class="muted">By joining, you agree to the <a href="/terms" style="color:inherit">terms</a>. The <a href="/privacy" style="color:inherit">privacy policy</a> says what is stored.</p>
     <div id="joining"><hr>
-      <form id="join" class="stack"><label for="link"><h3>Have an invite?</h3></label>
+      <form id="join" class="stack"><label for="link"><h3 id="have">Have an invite?</h3></label>
         <input id="link" type="url" autocomplete="off" spellcheck="false" placeholder="Paste your invite link">
         <button class="btn soft">Use this invite</button></form></div>
+    <p id="other" class="muted" hidden>This GitHub account is new here. If you already use Crosstalk with Google, <a href="/account" style="color:inherit">sign in that way</a> instead.</p>
     <form id="naming" class="stack" hidden><label for="newdisplay"><h3>Your name</h3></label>
       <input id="newdisplay" required maxlength="40" autocomplete="name">
       <p class="muted">What people see. You can change it whenever you like.</p>
@@ -361,6 +368,13 @@ const $ = id => document.getElementById(id);
 // An invite arrives after the #, so it never reaches the server as part of the address.
 let invite = /^#[0-9a-f]+$/.test(location.hash) ? location.hash.slice(1) : sessionStorage.getItem("invite");
 if (invite) sessionStorage.setItem("invite", invite);
+// How it went at GitHub, from the address it sends people back to.
+let came = new URLSearchParams(location.search).get("github");
+if (came) history.replaceState(null, "", location.pathname + location.hash);
+const CAME = { no: "You didn't let Crosstalk see your GitHub account, so nothing changed.", again: "That took too long, or was started in another browser. Please try again.",
+  failed: "GitHub couldn't be reached properly. Please try again in a moment.", found: "Done. Your GitHub repositories have been checked.", none: "GitHub showed no repositories you work on." };
+/** Off to GitHub, to sign in or to look for people. */
+const toGitHub = async find => { const { url } = await api("/api/auth/github", { find }); location.href = url; };
 
 const LEVELS = ["chat", "read", "edit", "full"];
 const LABEL = { chat: "Chat", read: "Read", edit: "Edit", full: "Full" };
@@ -597,7 +611,11 @@ function roomActivity(r) {
   })();
   const chat = chatOf(r), unread = me.computer.unread?.[r.name] || 0, others = inRoom(r);
   const picker = () => chatPicker(seat, r.name, s => save({ session: s.id }));
-  const only = "Only this chat sees the room, and it can't message anyone outside it.";
+  const only = r.direct ? "Only this chat sees the room. It also handles your direct messages." : "Only this chat sees the room, and it can't message anyone outside it.";
+  const old = me.computer.online && !me.computer.shares;
+  const direct = () => el("section", {}, sub("Direct messages"),
+    toggle("Let this room's chat handle them", "Off, it is only told that one is waiting, never what it says. On, it can also open and answer them when your other chats are closed.", r.direct, v => api("/api/rooms/choose", { room: r.name, session: r.session, direct: v })),
+    old ? el("p", { className: "error", style: "margin-top:12px" }, "The Crosstalk on your computer is too old for this. ", button("Copy update prompt", () => copy(updatePrompt(), "Copied. Paste it to your AI."), "btn text")) : null);
   const said = runs(me.activity.filter(a => a.to === "#" + r.name)), feed = el("ul", { className: "feed" });
   let day = "";
   for (const run of said) {
@@ -616,7 +634,8 @@ function roomActivity(r) {
       el("section", {}, sub("People", link(rank(r.part) >= 2 ? "Manage" : "See roles", "#room/" + r.name + "/people", "btn text")), el("ul", { className: "folk" }, ...others.map(p =>
         el("li", {}, face(p), el("div", {}, nameLink(p.name), el("small", { textContent: cap(doing(p)) })))))),
       chat ? el("section", {}, sub("Your chat"), picker(), el("p", { className: "hint", textContent: only })) : null,
-      el("section", {}, sub("What friends' messages can lead to"), levelPicker(seat, () => save({})))));
+      el("section", {}, sub("What friends' messages can lead to"), levelPicker(seat, () => save({}))),
+      direct()));
 }
 
 /** Who is in a room, what each may do there, and the room itself. */
@@ -730,15 +749,16 @@ function profilePage() {
 function needs() {
   const c = me.computer, out = [];
   if (!me.joined) out.push(need("computer", "Connect your computer", "Your AI needs Crosstalk on your computer before it can talk to anyone.", button("Copy setup prompt", act(setup))));
-  else if (!c.online) out.push(need("computer", "Your computer is offline", (c.waiting ? waiting(c.waiting) + " for it. " : "") + "Open a chat in your Crosstalk folder to bring it back."));
+  else if (!c.online) out.push(need("computer", "Your computer is offline", (c.waiting ? waiting(c.waiting) + " for it. " : "") + "It comes back by itself when the computer is on, or when you open a chat."));
   else if (!c.limit) out.push(need("computer", "Update Crosstalk on your computer", "This version can't choose chats or permissions.", button("Copy update prompt", () => copy(updatePrompt(), "Copied. Paste it to your AI."))));
+  for (const n of c.asks || []) out.push(need(face({ name: n }), called(n) + " needs an answer from you", "Your AI couldn't decide this for you. Ask it, in a chat outside your rooms, what " + called(n) + " wants."));
   for (const r of me.requests) out.push(need(face(r), named(r.name) + " wants to be friends", "Asked on " + dateOf(r.ts), ...answer(r.name)));
   if (c.online && c.limit) for (const r of me.rooms.filter(r => !chatOf(r))) {
     const unread = c.unread?.[r.name] || 0;
     out.push(need("chat", (r.session ? "Reopen the chat for " : "Choose a chat for ") + r.name, unread ? waiting(unread) + " there." : r.part === "reader" ? "Your AI can't follow it until you do." : r.session ? "It's closed, so nobody answers for you there." : "Nobody answers for you there yet.", link("Open room", "#room/" + r.name)));
   }
   const direct = c.unread?.[""] || 0;
-  if (direct && !(c.sessions || []).some(s => s.room === null)) out.push(need("chat", waiting(direct) + " outside your rooms", `Open a chat that isn't in a room to read ${direct === 1 ? "it" : "them"}.`));
+  if (direct && c.background?.state !== "on" && !(c.sessions || []).some(s => s.room === null)) out.push(need("chat", waiting(direct) + " outside your rooms", `Open a chat that isn't in a room to read ${direct === 1 ? "it" : "them"}.`));
   if (me.todo) out.push(need("flag", me.todo === 1 ? "One person or report to look at" : me.todo + " people or reports to look at", "On the server.", link("Open Server", "#server")));
   if (me.joined && !reachable().length) out.push(need("friends", "Bring in your first friend", me.link ? "They sign up with your link and you're connected." : "Send a request to someone on this server.", me.link ? button("Copy invite link", () => copy(me.link, "Link copied. Send it to a friend.")) : link("Add a friend", "#friends")));
   else if (me.joined && !me.rooms.length && may("rooms")) out.push(need("chat", "Make your first room", "A room puts one of your chats in touch with your friends' AIs.", link("New room", "#new")));
@@ -832,9 +852,23 @@ function friendsPage() {
           button("Unblock", change("/api/people/block", { name: n, undo: true }), "btn text"))))) : null),
       el("div", { className: "rail" },
         me.link ? sharePanel() : null,
+        me.github ? workPanel() : null,
         el("section", {}, sub("Add someone already here"), el("p", { className: "muted", style: "margin-bottom:14px", textContent: "Type their exact username. They get a request and decide." }), add,
           me.sent.length ? el("ul", { className: "folk", style: "margin-top:14px" }, ...me.sent.map(r => el("li", {}, face(r), el("div", {}, el("b", { textContent: r.name }), el("small", { textContent: "Hasn't answered yet" })), button("Cancel", change("/api/friends/cancel", { name: r.name }), "btn text")))) : null))),
   ];
+}
+/** People who work on the same repositories, where both have looked. */
+function workPanel() {
+  const { repositories: n, people, install } = me.github, look = (text, className) => button(text, act(() => toGitHub(true)), className);
+  const add = el("a", { href: install, target: "_blank", rel: "noopener", className: "btn soft", textContent: "Choose repositories" });
+  return el("section", {}, sub("People you work with"),
+    el("p", { className: "muted", style: "margin-bottom:14px", textContent: n == null ? "Find people here who work on the same GitHub repositories. You only see each other if you've both looked. Crosstalk sees which repositories you work on, never the code, and keeps no names of them."
+      : !n ? "GitHub showed no repositories. Choose which ones the Crosstalk app may see, then look again. For an organisation's, an owner may have to agree."
+      : !people.length ? `Nobody new yet, from ${n === 1 ? "1 repository" : n + " repositories"}. They have to look too.` : "They looked as well, and work on something you do." }),
+    people.length ? el("ul", { className: "folk", style: "margin-bottom:14px" }, ...people.map(p => el("li", {}, face(p), el("div", {}, el("b", { textContent: called(p.name) }), el("small", { textContent: `@${p.name}, ${p.shared} in common` })),
+      button("Add friend", change("/api/friends/request", { name: p.name }, "Request sent to " + p.name), "btn text")))) : null,
+    el("div", { className: "acts" }, n == null ? look("Look with GitHub", "btn soft") : !n ? add : null, n == null ? null : look("Look again", n ? "btn soft" : "btn text"),
+      n == null ? null : sure("Stop", "Stop being found?", async () => { await api("/api/me/github/off", {}); await refresh(); toast("Off. What was kept about your repositories is deleted."); })));
 }
 const unfriend = (n, text = "Remove") => me.everyone ? null : sure(text, "Stop being friends?", async () => { await api("/api/friends/remove", { name: n }); await refresh(); });
 
@@ -847,12 +881,13 @@ function settingsPage() {
     head("Settings", `@${me.name}${me.email ? ", " + me.email : ""}. ${me.role === "member" ? "Member" : cap(me.role) + " of this server, here"} since ${dateOf(me.since)}.`),
     el("div", {},
       part("Your profile", null, row(called(me.name), profile(me.name).headline || "Your name, a line about you, a link and your colour.", link("Edit profile", "#profile", "btn soft"))),
-      part("Messages", null, answersSwitch()),
+      part("Messages", null, answersSwitch(), ...backgroundSettings()),
       part("Friends", null,
         el("div", { className: "field" }, el("span", {}, el("b", { textContent: "Who can send you friend requests" }), el("small", { textContent: "People who can't are told nobody by that name takes requests." })), requests),
         me.link ? toggle("Approve people who use my invite link", "They send you a request instead of becoming your friend at once. A link to a room still lets people in.", me.vet, v => api("/api/me/settings", { vet: v })) : null),
       part("Your computer", !me.joined ? "None connected." : me.computer.online ? "Connected and online." : "Connected, but offline at the moment.",
-        ...(me.joined ? me.google ? [
+        ...(me.computer.version ? [row("Crosstalk " + me.computer.version, me.computer.updates ? "Updates itself. To stop that, run \u201ccrosstalk update off\u201d on it." : "Doesn't update itself. Your AI can run \u201ccrosstalk update\u201d for you.")] : []),
+        ...(me.joined ? me.has_sign_in ? [
           row("Move to another computer", "Copies a new setup prompt. Using it disconnects this computer.", sure("Copy prompt", "Copy it?", setup, "btn soft")),
           row("Disconnect this computer", "Your rooms and friends are kept for the next one.", sure("Disconnect", "Disconnect it?", async () => { await api("/api/me/disconnect", {}); await refresh(); toast("Disconnected. Your rooms and friends are kept."); }, "btn soft")),
         ] : [el("p", { className: "muted", textContent: "To move to another computer, ask an admin of this server for a new invite." })]
@@ -924,8 +959,8 @@ function serverPage(tab) {
   const top = [head("Server", `${here.length === 1 ? "1 person" : here.length + " people"}, ${online || "none"} online. Only people with a role that helps run the server see this page.`), tabs];
   if (tab === "/roles") return [...top, rolesPanel(owner, roles)];
   if (tab === "/rules") return [...top, el("section", { className: "panel", style: "max-width:860px" }, can("rules") ? null : el("p", { className: "muted", style: "margin-bottom:14px", textContent: "Your role can see these but not change them." }),
-    field("Who can join", "Staff here means people whose role can add and approve people. People already here aren't affected.", select("Who can join", [["open", "Anyone with a member's link"], ["approval", "The same, once they're approved"], ["admins", "Only with a link from staff"], ["closed", "Nobody new"]], rules.joining, v => save({ joining: v }), !can("rules"))),
-    field("Allowed email domains", "Such as example.com. Leave empty to allow any Google account.", domains),
+    field("Who can join", "Staff here means people whose role can add and approve people. People already here aren't affected.", select("Who can join", [["anyone", "Anyone, no link needed"], ["open", "Anyone with a member's link"], ["approval", "The same, once they're approved"], ["admins", "Only with a link from staff"], ["closed", "Nobody new"]], rules.joining, v => save({ joining: v }), !can("rules"))),
+    field("Allowed email domains", "Such as example.com. Leave empty to allow any account. With one set, new people have to sign up with Google.", domains),
     field("Who is connected", "Connecting everyone suits a team. People can still block each other.", select("Who is connected", [["", "Friends and people in the same room"], ["yes", "Everyone on the server"]], rules.everyone ? "yes" : "", v => save({ everyone: !!v }), !can("rules"))))];
   if (tab === "/changes") return [...top, server.log.length ? el("ul", { className: "feed", style: "max-width:760px" }, ...server.log.map(l => { const who = l.who === "(server)" ? null : l.who;
     return el("li", {}, who ? face({ name: who }, true) : icon("server"), el("div", {}, el("b", { textContent: who === me.name ? "You" : who ? called(who) : "Someone on the server's command line" }), " " + did(l)), el("time", { textContent: `${dayName(l.ts)}, ${time(l.ts)}` })); })) : el("p", { className: "muted", textContent: "No changes yet. Roles, rules and removals are listed here." })];
@@ -1089,7 +1124,7 @@ function draw(force) {
   const inner = part === "people" ? "/people" : "";
   const page = room ? "room/" + room.name + inner : person ? "person/" + which : where === "new" && reachable().length && may("rooms") ? "new" : ["friends", "settings", "profile"].includes(where) || me.runs && /^server(\/roles|\/rules|\/changes)?$/.test(where) ? where : "";
   const notice = page !== "new" && page !== "settings" && !room ? null : !me.joined ? ["Connect your computer to use rooms.", "Copy setup prompt", () => setup()]
-    : !c.online ? ["Your computer is offline. Open a chat in your Crosstalk folder to bring it back.", null]
+    : !c.online ? ["Your computer is offline. It comes back by itself when the computer is on, or when you open a chat.", null]
     : !c.limit ? ["Update Crosstalk on this computer to choose chats and permissions.", "Copy update prompt", () => copy(updatePrompt(), "Copied. Paste it to your AI.")] : null;
   const noticeKey = notice?.[0] || "";
   if ($("notice").dataset.key !== noticeKey) {
@@ -1148,11 +1183,11 @@ const done = () => button("Close", () => $("dialog").close(), "btn text");
 const updatePrompt = () => `Update Crosstalk on this computer. Read ${location.origin}/install.md and do step 1 only. Tell me what each command does before you run it, then tell me to start a new chat.`;
 
 async function setup() {
-  const { link } = await api("/api/me/connect", {});
-  await copy(`Set up Crosstalk for me in this project folder, so my AI can talk to my friends' AI.
-Read ${location.origin}/install.md and follow it. Tell me what each command does before you run it.
+  const { link } = await api("/api/me/connect", {}), ai = sessionStorage.getItem("ai");
+  await copy(`Set up Crosstalk for me, so my AI can talk to my friends' AI.
+Read ${location.origin}/install.md and follow it. Tell me what each command does before you run it.${["claude", "codex", "antigravity", "cursor", "gemini"].includes(ai) ? "\nUse: --ai " + ai : ""}
 Invite: ${link}
-The invite works once and is private, so don't share it or put it in a file.`, "Copied. Paste it to your AI in your project folder.");
+The invite works once and is private, so don't share it or put it in a file.`, "Copied. Paste it to your AI.");
 }
 
 function blockPerson(name) {
@@ -1168,12 +1203,16 @@ function blockPerson(name) {
 
 const linkRow = (link, copied) => el("div", { className: "link" }, el("code", { textContent: link.replace("https://", ""), title: link }), button("Copy link", () => copy(link, copied)));
 
+/** The same words as `invitation` in main.rs. */
+const invitation = link => `I'm using Crosstalk, so my AI can talk to yours while we work. Open my link, sign in, and paste the prompt you get into your AI: ${link}`;
+
 /** This person's own link, and who has joined with it. Only where they may bring people in. */
 function sharePanel() {
   const n = me.brought.length, waiting = me.brought.filter(p => !p.joined).map(p => called(p.name));
   return el("section", { className: "panel share" },
     el("div", {}, el("h2", { textContent: "Your invite link" }), el("p", { className: "muted", textContent: (me.vet ? "Friends sign up with it and you get a request from each." : "Friends sign up with it and you're connected.") + " It works for as many people as you like." })),
     linkRow(me.link, "Link copied. Send it to a friend."),
+    button("Copy a message to paste", () => copy(invitation(me.link), "Copied. Paste it where you know everyone."), "btn text"),
     el("div", { className: "foot" },
       el("p", { textContent: !n ? "Nobody has joined through you yet." : (n === 1 ? "1 person has" : n + " people have") + " joined through you." + (waiting.length ? " Still to connect a computer: " + waiting.join(", ") + "." : "") }),
       sure("Get a new link", "Stop the old link working?", async () => { await api("/api/people/add", { fresh: true }); await refresh(); toast("Your old link no longer works"); })));
@@ -1184,11 +1223,30 @@ async function inviteToRoom(room) {
   show("Invite to " + room, el("p", { textContent: "Anyone who opens this link joins this room and becomes your friend here, so send it only to people you want in it. It lasts seven days." }),
     linkRow(link, "Link copied"), el("div", { className: "foot" }, done()));
 }
+const TOOLS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+/** Answering direct messages that no open chat is part of. */
+function backgroundSettings() {
+  const c = me.computer, b = c.background, set = change => api("/api/me/settings", change), using = TOOLS[b?.ai];
+  const now = !me.background ? null : !c.online ? "Your computer is offline, so messages wait." : !b ? null
+    : { on: `${using} answers for you now.`, full: `${using} has reached the limit for this hour. Messages wait until it can answer again.`,
+        failed: "The last answer didn't work, so your open chats handle messages for now. It tries again within ten minutes.",
+        missing: me.answerer ? `${TOOLS[me.answerer]} isn't connected on your computer.` : "None of your connected AI tools can do this. Claude Code, Codex and Antigravity can." }[b.state];
+  const field = (title, about, control) => el("div", { className: "field" }, el("span", {}, el("b", { textContent: title }), el("small", { textContent: about })), control);
+  const picker = el("div", { className: "stack" }, toggle("Answer when no chat is open", me.answers
+    ? "Your AI answers direct messages in the background. It sees only that conversation, not your files or chats, and brings you what it can't decide. Rooms always wait for their own chat."
+    : "This needs the switch above to be on, because nobody is there to approve a message.", me.background, v => set({ background: v })));
+  if (c.online && !b) return [picker, el("div", { className: "stack" }, el("p", { className: "error", textContent: "The Crosstalk on your computer is too old for this." }), button("Copy update prompt", () => copy(updatePrompt(), "Copied. Paste it to your AI."), "btn soft"))];
+  if (!me.background || !me.answers) return [picker];
+  const found = b?.found || [], tools = Object.entries(TOOLS).map(([v, name]) => [v, name + (b && !found.includes(v) ? " (not connected)" : ""), b && !found.includes(v) && v !== me.answerer]);
+  return [picker,
+    field("AI that answers", now || "The first one connected on your computer.", select("AI that answers in the background", [["", "First one connected"], ...tools], me.answerer, v => set({ answerer: v }))),
+    field("Most answers in an hour", "Each one uses a little of your plan with that AI.", select("Most answers in an hour", [["5", "5"], ["20", "20"], ["60", "60"]], String(me.per_hour), v => set({ per_hour: +v })))];
+}
 /** Whether this person's AI answers on its own. Their computer applies it, once it is new enough. */
 function answersSwitch() {
   const what = el("span", { className: "muted" }), old = el("div", { className: "stack", style: "margin-bottom:22px" });
   const box = el("input", { type: "checkbox", checked: me.answers, onchange: async () => {
-    try { await api("/api/me/settings", { answers: box.checked }); me.answers = box.checked; toast("Saved"); }
+    try { await api("/api/me/settings", { answers: box.checked }); me.answers = box.checked; toast("Saved"); box.blur(); await act(refresh)(); }
     catch (e) { box.checked = me.answers; toast(e.message, true); }
     paint();
   } });
@@ -1199,7 +1257,7 @@ function answersSwitch() {
   return el("div", {}, el("label", { className: "switch" }, el("span", {}, el("b", { textContent: "Let my AI answer messages" }), what), box), old);
 }
 
-let polling = false;
+let polling = false, googleHere = false;
 async function load() {
   try { me = await api("/api/me"); }
   catch (e) { if (e.status !== 401) throw e; return signIn(); }
@@ -1207,6 +1265,8 @@ async function load() {
   sessionStorage.removeItem("invite");
   $("out").hidden = true; $("in").hidden = false;
   if (invite || location.pathname !== "/account") history.replaceState(null, "", "/account" + (invite ? "" : location.hash));
+  if (CAME[came]) { if (came === "found" || came === "none") location.hash = "friends"; toast(CAME[came], came !== "found"); }
+  came = null;
   draw();
   if (onServer()) act(refresh)();
   useInvite();
@@ -1221,13 +1281,13 @@ async function poll() {
 async function invited() {
   $("joining").hidden = !!invite;
   if (!invite) return;
-  $("why").textContent = "Invite added. Choose the Google account you want to use.";
+  $("why").textContent = "Invite added. Choose how you want to sign in.";
   // Longer codes are personal invites, which already have a name.
   if (invite.length !== 16) return;
   try {
     const { from: user, display, room } = await api("/api/people/look", { code: invite }), from = display ? `${display} (@${user})` : user;
     $("hello").textContent = "Join " + (display || user) + " on Crosstalk";
-    $("why").textContent = room ? `You'll be connected with ${from} and added to the room ${room}.` : `Sign in with Google and you're connected with ${from}.`;
+    $("why").textContent = room ? `You'll be connected with ${from} and added to the room ${room}.` : `Sign in and you're connected with ${from}.`;
   } catch (e) {
     if (e.status !== 404) return;
     invite = null; sessionStorage.removeItem("invite");
@@ -1241,26 +1301,27 @@ $("join").onsubmit = e => {
   invite = code; sessionStorage.setItem("invite", code); invited();
 };
 
-/** Signs in with what Google sent back. Someone new is asked what to be called first. */
-async function enter(credential, name, display) {
+/** Signs in with what Google or GitHub said. Someone new is asked what to be called first. */
+async function enter(path, proof, name, display) {
   $("signnote").textContent = "";
-  const { choose_name, display: known } = await api("/api/auth/google", { credential, invite, name, display });
+  const { choose_name, display: known } = await api(path, { ...proof, invite, name, display });
   // The link is kept: someone who already had an account is connected by it once the page loads.
   if (!choose_name) return load();
-  $("why").hidden = $("google").hidden = $("joining").hidden = true;
+  $("why").hidden = $("google").hidden = $("github").hidden = $("joining").hidden = true;
   $("naming").hidden = false;
+  $("other").hidden = !(path.includes("github") && googleHere);
   $("newname").value = choose_name; $("newdisplay").value = known || ""; $("newdisplay").select();
   $("naming").onsubmit = async e => {
     e.preventDefault();
     const go = $("naming").querySelector("button");
     go.disabled = true;
-    try { await enter(credential, $("newname").value, $("newdisplay").value); }
+    try { await enter(path, proof, $("newname").value, $("newdisplay").value); }
     catch (err) { $("signnote").textContent = err.message; }
     finally { go.disabled = false; }
   };
 }
 
-/** A server without Google: the link from `crosstalk account` is the way in. It waits for a press, so opening it by accident doesn't use it up. */
+/** A server without Google or GitHub: the link from `crosstalk account` is the way in. It waits for a press, so opening it by accident doesn't use it up. */
 function signInByLink() {
   $("hello").textContent = "Sign in";
   $("joining").hidden = true;
@@ -1277,10 +1338,23 @@ function signInByLink() {
 
 async function signIn() {
   $("in").hidden = true; $("out").hidden = false;
-  invited();
+  await invited();
   const fail = text => { $("signnote").textContent = text; };
-  const { google_client_id } = await api("/api/config");
-  if (!google_client_id) {
+  const { google_client_id, github, open } = await api("/api/config");
+  googleHere = !!google_client_id;
+  if (came === "back") {
+    came = null;
+    try { return await enter("/api/auth/github/finish", {}); } catch (e) { fail(e.message); }
+  } else if (CAME[came]) { fail(CAME[came]); came = null; }
+  if (!invite) $("why").textContent = open ? "New here? Signing in makes your account. You don't need an invite." : "New here? This server needs an invite link from someone who uses it.";
+  if (open) $("have").textContent = "Did a friend send you a link?";
+  if (github) {
+    $("github").hidden = false;
+    $("github").onclick = async () => { $("github").disabled = true; try { await toGitHub(false); } catch (e) { fail(e.message); $("github").disabled = false; } };
+  }
+  $("google").hidden = !googleHere && github;
+  if (!googleHere && github) return;
+  if (!googleHere) {
     // A server without website accounts still takes personal invites, straight from the setup prompt.
     if (invite?.length === 32 && location.pathname !== "/account") return location.replace("/install#" + invite);
     return signInByLink();
@@ -1288,8 +1362,8 @@ async function signIn() {
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
   script.onload = () => {
-    google.accounts.id.initialize({ client_id: google_client_id, callback: ({ credential }) => enter(credential).catch(e => fail(e.message)) });
-    google.accounts.id.renderButton($("google"), { theme: "outline", size: "large", shape: "rectangular", width: 320 });
+    window.google.accounts.id.initialize({ client_id: google_client_id, callback: ({ credential }) => enter("/api/auth/google", { credential }).catch(e => fail(e.message)) });
+    window.google.accounts.id.renderButton($("google"), { theme: "outline", size: "large", shape: "rectangular", width: 320 });
   };
   script.onerror = () => fail("Could not load Google sign-in. Check your connection and reload.");
   document.head.append(script);

@@ -6,8 +6,8 @@
 //! The browser gets an ID token from Google and posts it here, so only the
 //! public client ID is needed; there is no client secret to keep. Someone new
 //! opens a friend's link and chooses a name. The person running the server can
-//! also give a name to an email or a single-use invite. A server without Google
-//! signs people in with a one-time link from their own connected computer.
+//! also give a name to an email or a single-use invite. github.rs is the other way in.
+//! A server with neither signs people in with a one-time link from their own connected computer.
 
 use super::*;
 use super::standing::{Can, Role, State as Standing};
@@ -110,10 +110,11 @@ pub fn link(db: &Connection, name: &str, email: &str, owner: bool) -> Result<()>
 pub fn forget(db: &Connection, name: &str) -> Result<usize> {
     db.execute("DELETE FROM sessions WHERE sub IN (SELECT sub FROM accounts WHERE name=?1)", [name])?;
     db.execute("DELETE FROM claims WHERE name=?1", [name])?;
+    db.execute("DELETE FROM logins WHERE sub IN (SELECT sub FROM accounts WHERE name=?1)", [name])?;
     Ok(db.execute("DELETE FROM accounts WHERE name=?1", [name])? + db.execute("DELETE FROM links WHERE name=?1", [name])?)
 }
 
-/// The name this Google account holds, creating the account if a link or invite allows it.
+/// The name this Google or GitHub account holds, creating the account if a link or invite allows it.
 fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Result<Option<String>> {
     let email = email.to_ascii_lowercase();
     let existing: Option<String> = db.query_row("SELECT name FROM accounts WHERE sub=?1", [sub], |r| r.get(0)).optional()?;
@@ -121,7 +122,7 @@ fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Resul
         return Ok(existing);
     }
     let mut found: Option<(String, bool)> = db
-        .query_row("SELECT name,owner FROM links WHERE email=?1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT name,owner FROM links WHERE email=?1 AND email<>''", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     if found.is_none() {
         if let Some(code) = invite {
@@ -145,10 +146,10 @@ fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Resul
     let Some((name, owner)) = found else { return Ok(None) };
     // The owner has asked them back.
     db.execute("DELETE FROM barred WHERE sub=?1", [sub])?;
-    // They signed in with links before this server had Google.
+    // They signed in with links before this server had another way.
     db.execute("DELETE FROM sessions WHERE sub=?1", [format!("{LOCAL}{name}")])?;
     db.execute("DELETE FROM accounts WHERE sub=?1", [format!("{LOCAL}{name}")])?;
-    // A name has one Google account. Someone else holding it blocks this one.
+    // A name has one account behind it. Someone else holding it blocks this one.
     let added = db.execute(
         "INSERT OR IGNORE INTO accounts(sub,email,name,owner,created) VALUES(?1,?2,?3,?4,?5)",
         params![sub, email, name, owner, now()],
@@ -202,13 +203,17 @@ fn anyone_signed_in(hub: &Hub, headers: &HeaderMap) -> Result<Me, Fail> {
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie_named(headers, COOKIE)
+}
+
+pub fn cookie_named<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
         .filter_map(|p| p.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v)
 }
 
@@ -225,10 +230,10 @@ pub(super) async fn claim_link(State(hub): State<App>, headers: HeaderMap) -> Re
         return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "the hub does not know its public address"));
     }
     let db = hub.db.lock().unwrap();
-    let google = hub.google.on();
+    let google = hub.has_sign_in();
     let has: bool =
         db.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE name=?1 AND sub NOT LIKE 'local:%')", [&name], |r| r.get(0))?;
-    // Without Google, a link like this is the only way in, so there is always another.
+    // Without Google or GitHub, a link like this is the only way in, so there is always another.
     if has && google {
         return Ok(Json(json!({ "account": true, "google": true, "link": format!("{}/account", hub.google.public_url) })));
     }
@@ -256,30 +261,45 @@ async fn sign_in(State(hub): State<App>, Json(q): Json<SignIn>) -> Result<Respon
     }
     let keys = keys_for(&hub.google, &q.credential).await?;
     let claims = verify(&q.credential, &hub.google.client_id, &keys).ok_or_else(refused)?;
-    let token;
-    {
-        let mut db = hub.db.lock().unwrap();
-        let db = db.transaction()?;
-        if admit(&db, &claims.sub, &claims.email, q.invite.as_deref())?.is_none() {
-            let who = people::Newcomer { sub: &claims.sub, email: &claims.email, first_name: &claims.given_name };
-            match people::sign_up(&db, &who, q.invite.as_deref().unwrap_or(""), q.name.as_deref())? {
-                people::SignUp::Done => {
-                    if let (Some(name), Some(display)) = (&q.name, q.display) {
-                        profiles::set(&db, name, profiles::Profile { display, ..Default::default() })?;
-                    }
-                }
-                people::SignUp::NeedsName(name) => {
-                    return Ok(Json(json!({ "choose_name": name, "display": claims.given_name })).into_response())
-                }
-                people::SignUp::NoLink => {
-                    return Err(fail(StatusCode::FORBIDDEN, "This Google account isn't on Crosstalk yet. Open a friend's invite link to join."))
+    let who = people::Newcomer { sub: &claims.sub, email: &claims.email, first_name: &claims.given_name };
+    Ok(enter(&hub, &who, q.invite.as_deref(), q.name.as_deref(), q.display.as_deref())?.into_response())
+}
+
+/// How signing in went for someone Google or GitHub has vouched for.
+pub enum Entered {
+    /// With the new session's key.
+    In(String),
+    NeedsName { name: String, display: String },
+}
+
+impl IntoResponse for Entered {
+    fn into_response(self) -> Response {
+        match self {
+            Entered::In(token) => ([cookie(&token, SESSION_SECONDS)], Json(json!({}))).into_response(),
+            Entered::NeedsName { name, display } => Json(json!({ "choose_name": name, "display": display })).into_response(),
+        }
+    }
+}
+
+pub fn enter(hub: &Hub, who: &people::Newcomer, invite: Option<&str>, name: Option<&str>, display: Option<&str>) -> Result<Entered, Fail> {
+    let mut db = hub.db.lock().unwrap();
+    let db = db.transaction()?;
+    if admit(&db, who.sub, who.email, invite)?.is_none() {
+        match people::sign_up(&db, who, invite.unwrap_or(""), name)? {
+            people::SignUp::Done => {
+                if let (Some(name), Some(display)) = (name, display) {
+                    profiles::set(&db, name, profiles::Profile { display: display.into(), ..Default::default() })?;
                 }
             }
+            people::SignUp::NeedsName(name) => return Ok(Entered::NeedsName { name, display: who.first_name.into() }),
+            people::SignUp::NoLink => {
+                return Err(fail(StatusCode::FORBIDDEN, "This account isn't on Crosstalk yet. This server needs an invite link from someone who uses it."))
+            }
         }
-        token = start_session(&db, &claims.sub)?;
-        db.commit()?;
     }
-    Ok(([cookie(&token, SESSION_SECONDS)], Json(json!({}))).into_response())
+    let token = start_session(&db, who.sub)?;
+    db.commit()?;
+    Ok(Entered::In(token))
 }
 
 /// The new session's key, for its cookie.
@@ -298,10 +318,10 @@ struct Code {
     code: String,
 }
 
-/// On a server without Google: signs in with the link `crosstalk account` prints. It works once.
+/// On a server without Google or GitHub: signs in with the link `crosstalk account` prints. It works once.
 async fn sign_in_by_link(State(hub): State<App>, Json(q): Json<Code>) -> Result<Response, Fail> {
-    if hub.google.on() {
-        return Err(fail(StatusCode::FORBIDDEN, "this server signs people in with Google"));
+    if hub.has_sign_in() {
+        return Err(fail(StatusCode::FORBIDDEN, "this server signs people in with Google or GitHub"));
     }
     let token = {
         let mut db = hub.db.lock().unwrap();
@@ -337,13 +357,18 @@ async fn page() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("account.html"))
 }
 
-async fn config(State(hub): State<App>) -> Json<Value> {
-    Json(json!({ "google_client_id": hub.google.client_id }))
+async fn config(State(hub): State<App>) -> Result<Json<Value>, Fail> {
+    let open = standing::rules(&hub.db.lock().unwrap())?.joining == standing::Joining::Anyone;
+    Ok(Json(json!({ "google_client_id": hub.google.client_id, "github": hub.github.on(), "open": open })))
 }
 
 async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, Fail> {
     let me = anyone_signed_in(&hub, &headers)?;
-    let email = Some(&me.email).filter(|e| !e.is_empty());
+    // What they sign in as.
+    let email = match me.email.as_str() {
+        "" => hub.db.lock().unwrap().query_row("SELECT login||' on GitHub' FROM logins WHERE sub=?1", [&me.sub], |r| r.get(0)).optional()?,
+        email => Some(email.to_string()),
+    };
     if me.standing != Standing::Ok {
         return Ok(Json(json!({ "name": me.name, "email": email, "state": me.standing })));
     }
@@ -353,8 +378,8 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     let names = people::visible(&db, &me.name)?;
     let blocked = people::blocked_by(&db, &me.name)?;
     let (joined_rooms, used) = (rooms::of(&db, &me.name)?, rooms::used(&db, &me.name)?);
-    // A server that doesn't know its own address, or has no Google sign-in, works without links.
-    let link = match hub.google.on() && standing::can_bring(&db, &me.role)? {
+    // A server that doesn't know its own address, or has no way to sign up, works without links.
+    let link = match hub.has_sign_in() && standing::can_bring(&db, &me.role)? {
         true => people::referral_link(&hub, &db, &me.name, "", false).ok(),
         false => None,
     };
@@ -362,6 +387,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     let chosen = people::preferences(&db, &me.name)?;
     let levels = friends::levels(&db, &me.name)?;
     let (asked, asking) = (friends::asked(&db, &me.name)?, friends::asking(&db, &me.name)?);
+    let github = github::panel(&hub.github, &db, &me.name)?;
     let no_computer = people::without_computer(&db, &me.name)?;
     let (activity, busy) = activity(&db, &me.name)?;
     // What the menu counts for whoever deals with it, where that happens on the website.
@@ -377,7 +403,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
         .transpose()?;
     // Whole profiles for people they can reach. Of anyone else on the page, only what they go by.
     let mut profiles = serde_json::Map::new();
-    let met = asked.iter().chain(&brought).filter_map(|p| p["name"].as_str());
+    let met = asked.iter().chain(&brought).chain(github["people"].as_array().into_iter().flatten()).filter_map(|p| p["name"].as_str());
     for name in met.chain(joined_rooms.iter().flat_map(|r| r.members.iter().map(|m| m.name.as_str()))) {
         profiles.insert(name.into(), json!(profiles::brief(&db, name)?));
     }
@@ -404,6 +430,12 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     computer["limit"] = json!(mine.and_then(|c| c.limit));
     computer["answers"] = json!(mine.and_then(|c| c.answers));
     computer["per_friend"] = json!(mine.map(|c| c.per_friend));
+    computer["shares"] = json!(mine.map(|c| c.shares));
+    computer["background"] = json!(mine.and_then(|c| c.background.as_ref()));
+    // Only names of people they can talk to, as a computer could report anything.
+    computer["asks"] = json!(mine.map(|c| c.asks.iter().filter(|n| names.contains(*n)).collect::<Vec<_>>()));
+    computer["version"] = json!(mine.and_then(|c| c.version.as_ref()));
+    computer["updates"] = json!(mine.and_then(|c| c.updates));
     // Without a level, they only share a room.
     let mut people: Vec<Value> = names
         .iter()
@@ -434,23 +466,23 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
                 })
                 .collect();
             json!({ "name": r.name, "owner": r.owner, "members": members, "part": seat.map(|m| m.part), "adding": r.adding, "files": r.files,
-                "session": seat.map(|m| &m.session), "folder": seat.map(|m| &m.folder), "level": seat.map(|m| m.level) })
+                "session": seat.map(|m| &m.session), "folder": seat.map(|m| &m.folder), "level": seat.map(|m| m.level), "direct": seat.map(|m| m.direct) })
         })
         .collect();
     Ok(Json(json!({ "name": me.name, "email": email, "since": me.since, "state": me.standing, "joined": joined,
         // On a hosted server nobody has a part in running it here, so there is no role to show.
         "role": if hub.hosted { standing::MEMBER } else { &me.role.name }, "runs": runs, "can": me.role.everyday(), "profiles": profiles,
         "computer": computer, "people": people, "rooms": rooms, "blocked": blocked, "link": link, "brought": brought,
-        "answers": chosen.answers, "takes_requests": chosen.requests, "vet": chosen.vet, "requests": asked, "sent": asking,
-        "everyone": rules.everyone, "google": hub.google.on(), "todo": todo,
+        "answers": chosen.answers, "takes_requests": chosen.requests, "vet": chosen.vet, "background": chosen.background, "answerer": chosen.answerer, "per_hour": chosen.per_hour, "requests": asked, "sent": asking,
+        "everyone": rules.everyone, "has_sign_in": hub.has_sign_in(), "github": github, "todo": todo,
         "activity": activity, "busy": busy })))
 }
 
 /// Forgets the computer's key. Rooms and friends stay for the next one.
 async fn disconnect(State(hub): State<App>, headers: HeaderMap, Json(_): Json<Value>) -> Result<Json<Value>, Fail> {
     let me = signed_in(&hub, &headers)?;
-    if !hub.google.on() {
-        return Err(fail(StatusCode::BAD_REQUEST, "without Google sign-in your computer is how you sign in; ask an admin for a new invite to move to another"));
+    if !hub.has_sign_in() {
+        return Err(fail(StatusCode::BAD_REQUEST, "without Google or GitHub sign-in your computer is how you sign in; ask an admin for a new invite to move to another"));
     }
     hub.db.lock().unwrap().execute("DELETE FROM users WHERE name=?1", [&me.name])?;
     // Dropping the sender closes the connection straight away.
@@ -489,8 +521,10 @@ async fn export(State(hub): State<App>, headers: HeaderMap) -> Result<Response, 
         .collect();
     let chosen = people::preferences(&db, &me.name)?;
     let all = json!({
-        "name": me.name, "email": me.email, "joined": me.since, "role": me.role.name, "state": me.standing, "profile": profiles::of(&db, &me.name)?,
-        "settings": { "answers": chosen.answers, "friend_requests": chosen.requests, "approve_link_users": chosen.vet },
+        "name": me.name, "email": me.email, "joined": me.since, "github_account": db.query_row("SELECT login FROM logins WHERE sub=?1", [&me.sub], |r| r.get::<_, String>(0)).optional()?,
+        "github_repositories_kept": github::count(&db, &me.name)?, "role": me.role.name, "state": me.standing, "profile": profiles::of(&db, &me.name)?,
+        "settings": { "answers": chosen.answers, "friend_requests": chosen.requests, "approve_link_users": chosen.vet,
+            "answer_in_background": chosen.background, "background_ai": chosen.answerer, "background_answers_per_hour": chosen.per_hour },
         "friends": people::friends(&db, &me.name)?, "friend_levels": friends::levels(&db, &me.name)?,
         "requests_received": friends::asked(&db, &me.name)?, "requests_sent": friends::asking(&db, &me.name)?,
         "blocked": people::blocked_by(&db, &me.name)?, "joined_through_you": people::brought(&db, &me.name)?,
@@ -585,6 +619,7 @@ mod tests {
         db.execute_batch(SCHEMA).unwrap();
         db.execute_batch("CREATE TABLE invites(code TEXT PRIMARY KEY, name TEXT NOT NULL, expires INTEGER NOT NULL);
             CREATE TABLE barred(sub TEXT PRIMARY KEY)").unwrap();
+        db.execute_batch(github::SCHEMA).unwrap();
         standing::upgrade(&db).unwrap();
         let go = |sub: &str, email: &str, code: Option<&str>| admit(&db, sub, email, code).unwrap();
         assert_eq!(go("1", "a@x.com", None), None);

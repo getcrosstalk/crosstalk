@@ -36,16 +36,18 @@ header a.brand:not(.btn){font:500 24px "Funnel Display",sans-serif;letter-spacin
 
 /* add to your agent */
 .add{width:min(720px,100%)}
-.bar{display:flex;align-items:center;gap:8px;padding:8px;background:var(--paper);border-radius:20px;box-shadow:0 30px 60px -24px rgb(38 37 30/.55);transition:box-shadow .2s}
+.bar{display:flex;width:fit-content;border-radius:14px;box-shadow:0 30px 60px -24px rgb(38 37 30/.55);transition:box-shadow .2s}
 .bar:focus-within{box-shadow:0 0 0 3px var(--accent),0 30px 60px -24px rgb(38 37 30/.55)}
-.bar input{flex:1;min-width:0;height:52px;border:0;background:none;padding:0 14px;outline:0}
-.bar input::placeholder{color:#6c6a5f;opacity:1}
-.bar .btn{min-height:52px;min-width:252px;padding:0 22px}
+.bar .btn,.bar .btn:hover{background:var(--paper);color:var(--ink)}
+.bar .btn:hover{background:#fff}
+.bar .btn{border-radius:14px;min-height:56px;min-width:310px;padding:0 22px}
 .mark{display:grid;place-items:center;width:22px;height:22px}
 .mark svg{width:22px;height:22px;grid-area:1/1}
-.mark[data-mono]{filter:brightness(0) invert(1)}
-.bar .btn.done{background:var(--accent)}
-.agents{position:relative;display:inline-flex;margin-top:18px;padding:4px;border-radius:14px;background:rgb(38 37 30/.82)}
+.mark[hidden]{display:none}
+.mark[data-mono]{filter:brightness(0)}
+.hero .bar,.hero .agents{margin-inline:auto}
+.bar .btn.done{background:var(--accent);color:#fff}
+.agents{position:relative;display:flex;width:fit-content;margin:18px 0 0;padding:4px;border-radius:14px;background:rgb(38 37 30/.82)}
 .agents button{position:relative;min-height:40px;padding:0 18px;border:0;background:none;border-radius:10px;color:#eceae4;font-size:15px;font-weight:500;cursor:pointer;transition:color .2s}
 .agents button[aria-pressed=true]{color:var(--ink)}
 .agents i{position:absolute;left:0;top:4px;height:40px;width:0;border-radius:10px;background:var(--paper)}
@@ -53,8 +55,6 @@ header a.brand:not(.btn){font:500 24px "Funnel Display",sans-serif;letter-spacin
 .agents .slides{transition:transform .32s var(--ease),width .32s var(--ease)}
 .note{min-height:26px;margin:14px auto 0;width:fit-content;max-width:100%;padding:3px 12px;border-radius:9px;background:var(--paper);font-size:15px}
 .note:empty{visibility:hidden}
-@keyframes nudge{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
-.bar.nudge{animation:nudge .16s 2}
 
 section{padding:clamp(72px,10vh,120px) var(--gut)}
 @media(min-width:861px){section{min-height:100svh;display:flex;flex-direction:column;justify-content:center}}
@@ -115,8 +115,8 @@ section{padding:clamp(72px,10vh,120px) var(--gut)}
 @media(prefers-reduced-motion:reduce){*,::before,::after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
 @media(max-width:860px){
   header a:not(.btn,.brand){display:none}
-  .bar{flex-wrap:wrap}.bar input{flex-basis:100%;text-align:center}.bar .btn{width:100%}
-  .agents button{padding:0 13px}
+  .bar,.agents{width:auto}.bar .btn{width:100%;min-width:0}
+  .agents button{flex:auto;padding:0 4px;font-size:14px}
   .top,.split{display:grid;grid-template-columns:1fr;gap:20px}.split{gap:36px}
   .canvas{grid-template-columns:1fr;justify-items:stretch}
   .win{min-height:0}

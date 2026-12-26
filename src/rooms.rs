@@ -33,6 +33,9 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if db.prepare("SELECT direct FROM members").is_err() {
+        db.execute_batch("ALTER TABLE members ADD COLUMN direct INTEGER NOT NULL DEFAULT 0;")?;
+    }
     // Rooms could share a session at first. The first room keeps it.
     db.execute_batch(
         "UPDATE members SET session='', folder='' WHERE session<>''
@@ -102,6 +105,8 @@ pub struct Member {
     pub folder: String,
     pub level: Safeguard,
     pub part: Part,
+    /// Whether this person's chat here also handles their direct messages. Nobody else is told.
+    pub direct: bool,
 }
 
 /// The rooms `who` belongs to.
@@ -122,10 +127,10 @@ pub fn of(db: &Connection, who: &str) -> rusqlite::Result<Vec<Room>> {
 }
 
 fn members(db: &Connection, room: &str) -> rusqlite::Result<Vec<Member>> {
-    db.prepare("SELECT name,session,folder,level,part FROM members WHERE room=?1 ORDER BY name")?
+    db.prepare("SELECT name,session,folder,level,part,direct FROM members WHERE room=?1 ORDER BY name")?
         .query_map([room], |r| {
             let level: String = r.get(3)?;
-            Ok(Member { name: r.get(0)?, session: r.get(1)?, folder: r.get(2)?, level: level.parse().unwrap_or_default(), part: part(r.get(4)?, Part::Reader) })
+            Ok(Member { name: r.get(0)?, session: r.get(1)?, folder: r.get(2)?, level: level.parse().unwrap_or_default(), part: part(r.get(4)?, Part::Reader), direct: r.get(5)? })
         })?
         .collect()
 }
@@ -367,6 +372,9 @@ struct Choice {
     /// Taken from the website only, so an AI can never loosen its own limits.
     #[serde(default)]
     level: Option<Safeguard>,
+    /// The same goes for letting a room's chat handle direct messages.
+    #[serde(default)]
+    direct: Option<bool>,
 }
 
 /// Which room each of a person's chats has been used for. A closed room is "".
@@ -413,6 +421,9 @@ async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice
     let tx = db.transaction()?;
     here(&tx, &q.room, &me.name)?;
     sit(&hub, &tx, &me.name, &q.room, &q.session, q.level.filter(|_| me.website))?;
+    if let Some(direct) = q.direct.filter(|_| me.website) {
+        tx.execute("UPDATE members SET direct=?3 WHERE room=?1 AND name=?2", params![q.room, me.name, direct])?;
+    }
     tx.commit()?;
     push(&hub, &db, &[me.name])?;
     Ok(Json(json!({})))
@@ -424,11 +435,13 @@ pub fn seats(db: &Connection, who: &str) -> Result<String> {
         .into_iter()
         .filter_map(|r| {
             let m = r.members.into_iter().find(|m| m.name == who)?;
-            Some((r.name, Seat { session: Some(m.session).filter(|s| !s.is_empty()), level: m.level }))
+            Some((r.name, Seat { session: Some(m.session).filter(|s| !s.is_empty()), level: m.level, direct: m.direct }))
         })
         .collect();
     let asked: Vec<Value> = friends::asked(db, who)?.into_iter().map(|r| r["name"].clone()).collect();
-    Ok(json!({ "rooms": seats, "answers": people::preferences(db, who)?.answers,
+    let chosen = people::preferences(db, who)?;
+    let background = json!({ "on": chosen.background, "ai": chosen.answerer, "per_hour": chosen.per_hour });
+    Ok(json!({ "rooms": seats, "answers": chosen.answers, "background": background,
         "friends": friends::levels(db, who)?, "requests": asked })
     .to_string())
 }

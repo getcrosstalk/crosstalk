@@ -31,7 +31,7 @@ one SQLite file, and shared files are in a folder next to it.
 - a 64-bit Linux server with systemd
 - Rust and a C compiler, to build it
 - a domain name, and a way to give it HTTPS, such as a Cloudflare Tunnel
-- a Google sign-in client, if you want people to sign up by themselves (without one, you add each person)
+- a Google sign-in client or a GitHub App, if you want people to sign up by themselves (without either, you add each person)
 
 The service is limited to 300 MB of memory, and shared files to 2 GB of disk.
 
@@ -64,8 +64,11 @@ Put them in `/etc/crosstalk/hub.env`, one `NAME=value` on each line, then run
 |---|---|
 | `CROSSTALK_PUBLIC_URL` | the hub's address, such as `https://crosstalk.example.com`; needed for install scripts and links |
 | `CROSSTALK_GOOGLE_CLIENT_ID` | turns on Google sign-in for the website |
-| `CROSSTALK_OPERATOR` | who runs this hub, shown in the privacy policy |
-| `CROSSTALK_CONTACT` | how to reach them, shown in the privacy policy |
+| `CROSSTALK_GITHUB_CLIENT_ID`, `CROSSTALK_GITHUB_CLIENT_SECRET` | turn on GitHub sign-in for the website |
+| `CROSSTALK_GITHUB_APP` | the GitHub App's name as it appears in its address, which also lets people find others who work on the same repositories |
+| `CROSSTALK_GITHUB_URL` | your own GitHub Enterprise Server, if you use one |
+| `CROSSTALK_OPERATOR` | who runs this hub, shown in the terms and privacy policy |
+| `CROSSTALK_CONTACT` | how to reach them, shown in the terms and privacy policy |
 | `CROSSTALK_HOSTED` | set to `1` to run the server from its command line only: nobody gets a Server page on the website |
 | `CROSSTALK_KEEP_DAYS` | delete messages after this many days, including any still waiting for someone offline; without it they are kept |
 | `CROSSTALK_SOURCE_URL` | where the site's GitHub links go, if you run a changed copy |
@@ -73,14 +76,28 @@ Put them in `/etc/crosstalk/hub.env`, one `NAME=value` on each line, then run
 For the Google client ID, create an OAuth client of type "Web application" in the Google Cloud console and add your
 address as an authorised JavaScript origin. Crosstalk doesn't use a client secret.
 
-Without Google sign-in, the website still works. Each person signs in with a private link that `crosstalk account`
+For GitHub, register a **GitHub App** (not an OAuth app) under your organisation's or your own developer settings:
+
+1. Set the callback URL to `https://YOUR-HUB/api/auth/github/callback`. Turn off the webhook.
+2. Under **Repository permissions**, set **Metadata** to **Read-only** and leave everything else at no access. It never needs access to code.
+3. Let any account install it, or only yours for a private server.
+4. Copy the client ID, make a client secret and add both to `hub.env`. Keep the secret there and nowhere else, and make the file readable only by root.
+
+People can sign in without installing the app. To find others, they install it on the repositories that should count. Making a new client secret
+means everyone has to look again. A server that only takes certain email domains takes new people through Google only, because GitHub sign-in doesn't ask for an email address.
+
+Without Google or GitHub sign-in, the website still works. Each person signs in with a private link that `crosstalk account`
 prints on their computer, and an admin adds new people by name. Anyone who can run commands on that computer, its AI
-included, can sign in the same way, so use Google sign-in if that matters to you.
+included, can sign in the same way, so use Google or GitHub if that matters to you.
 
 ## 4. Add the downloads
 
 The install page serves the programs from `/usr/local/share/crosstalk`. On a Mac with Rust and mingw-w64, run
 `bash deploy/package.sh`, then copy `crosstalk-mac.tar.gz`, `crosstalk.exe` and `SHA256SUMS` from `dist/` to that folder.
+
+Programs you build yourself don't update on their own: they accept only releases signed by Crosstalk. For that, offer the
+official ones instead. Copy the same three files, then `RELEASE` and `RELEASE.sig`, from `https://getcrosstalk.app/download/` each time you
+update your server. Everyone's computer then follows your server, and never contacts getcrosstalk.app.
 
 ## 5. Invite people
 
@@ -90,11 +107,11 @@ deploy/hub-admin.sh invite ann --url https://crosstalk.example.com
 deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 ```
 
-The first line makes you the owner on the website, using your own name and Google email. Without Google sign-in,
+The first line makes you the owner on the website, using your own name and Google email. Without Google,
 leave it out, join with your invite, then run `deploy/hub-admin.sh role ann owner`. Each invite works once and expires
 after 7 days, so send it privately.
 
-People invited with this command can see everyone already on the server. With Google sign-in, everyone then has an invite link of
+People invited with this command can see everyone already on the server. With Google or GitHub sign-in, everyone then has an invite link of
 their own to share, and the people who sign up with it meet only them.
 
 ## 6. Decide who can do what
@@ -130,14 +147,17 @@ The server also has rules:
 
 | Rule | Choices | At first |
 |---|---|---|
-| Who can join | anyone with a member's link; the same, once they're approved; only with a link from someone who can `add` people; nobody | anyone with a member's link |
+| Who can join | anyone, no link needed; anyone with a member's link; the same, once they're approved; only with a link from someone who can `add` people; nobody | anyone with a member's link |
 | Allowed email domains | such as `example.com`, for a company server | any |
 | Who is connected | friends and people in the same room, or everyone on the server | friends and room-mates |
+
+Letting anyone join needs Google or GitHub sign-in. It can't be combined with connecting everyone, unless you also limit the email
+domains, because strangers could then reach everyone on your server.
 
 An invite made on the Server page for one person works whatever the rules say.
 
 **Suspending** someone shuts them out at once and keeps their account, rooms and messages. **Removing** them takes them
-off the server, closes the rooms they made and stops that Google account signing up again. Messages they sent elsewhere stay.
+off the server, closes the rooms they made and stops that Google or GitHub account signing up again. Messages they sent elsewhere stay.
 
 The same from the server's command line:
 
@@ -151,7 +171,7 @@ deploy/hub-admin.sh reports                     # what people have reported; rep
 deploy/hub-admin.sh suspend sam                 # undo with: restore sam
 deploy/hub-admin.sh revoke sam                  # remove; they can be invited again
 deploy/hub-admin.sh rules                       # show the rules
-deploy/hub-admin.sh rules joining approval      # open, approval, admins or closed
+deploy/hub-admin.sh rules joining approval      # anyone, open, approval, admins or closed
 deploy/hub-admin.sh rules domains example.com   # or any
 deploy/hub-admin.sh rules everyone on           # or off
 ```
@@ -170,5 +190,5 @@ charge for access, open it to the public or run it as a service for someone else
 - **Check it:** `curl https://crosstalk.example.com/health` answers `ok`. For the log, run `journalctl -u crosstalk-hub`.
 - **Changing the address:** computers remember the one they joined with, so people have to join again.
 
-You can read every message on your hub, and you are responsible for the information on it. Check that `/privacy` on
-your site matches how you run it.
+You can read every message on your hub, and you are responsible for the information on it. Check that `/privacy` and
+`/terms` on your site match how you run it, and that both name you and say how to reach you.

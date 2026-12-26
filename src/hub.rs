@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -34,6 +34,8 @@ const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 mod accounts;
 #[path = "friends.rs"]
 mod friends;
+#[path = "github.rs"]
+mod github;
 #[path = "people.rs"]
 mod people;
 #[path = "profiles.rs"]
@@ -69,10 +71,35 @@ struct Conn {
     answers: Option<bool>,
     /// Whether their computer applies a level per friend. False from a bridge too old to.
     per_friend: bool,
+    /// Whether their computer shares direct messages between chats. False from a bridge too old to.
+    shares: bool,
+    /// How answering in the background is going. None from a bridge too old to do it.
+    background: Option<Background>,
+    /// Friends who need an answer from this person themselves.
+    asks: Vec<String>,
+    /// The Crosstalk on their computer, and whether it updates itself. Both unknown from an old one.
+    version: Option<String>,
+    updates: Option<bool>,
     /// Senders still being answered, by message.
     acks: HashMap<i64, oneshot::Sender<()>>,
     /// Told when there is a message for them in `waiting`.
     post: Arc<Notify>,
+}
+
+/// `state` is on, off, asking (their user approves each message), failed, missing (no AI tool found) or full
+/// (the hourly limit).
+#[derive(Serialize, Deserialize)]
+struct Background {
+    state: String,
+    ai: Option<String>,
+    found: Vec<String>,
+}
+
+impl Background {
+    fn makes_sense(&self) -> bool {
+        let known = |a: &String| crate::daemon::ANSWERERS.contains(&a.as_str());
+        ["on", "off", "asking", "failed", "missing", "full"].contains(&self.state.as_str()) && self.ai.iter().all(known) && self.found.iter().all(known)
+    }
 }
 
 struct Hub {
@@ -82,8 +109,16 @@ struct Hub {
     files: PathBuf,
     uploads: tokio::sync::Semaphore,
     google: accounts::Google,
+    github: github::GitHub,
     /// Run for anyone to use: nobody manages the server on the website, only on its command line.
     hosted: bool,
+}
+
+impl Hub {
+    /// Whether people sign in with an account they have elsewhere. If not, their computer signs them in.
+    fn has_sign_in(&self) -> bool {
+        self.google.on() || self.github.on()
+    }
 }
 
 type App = Arc<Hub>;
@@ -132,6 +167,7 @@ pub fn open_db(data: &Path) -> Result<Connection> {
     profiles::upgrade(&db)?;
     standing::upgrade(&db)?;
     waiting::upgrade(&db)?;
+    db.execute_batch(github::SCHEMA)?;
     Ok(db)
 }
 
@@ -168,7 +204,7 @@ const SERVER: &str = "(server)";
 
 /// One line for each person: name, role, state, email and whether they have joined.
 pub fn list(data: &Path) -> Result<String> {
-    let mut out = format!("{:<25}{:<25}{:<11}{:<11}{}\n", "NAME", "ROLE", "STATE", "COMPUTER", "EMAIL");
+    let mut out = format!("{:<25}{:<25}{:<11}{:<11}{}\n", "NAME", "ROLE", "STATE", "COMPUTER", "ACCOUNT");
     for p in standing::people(&open_db(data)?)? {
         let word = |k: &str| p[k].as_str().unwrap_or("").to_string();
         let state = if p["computer"] == false && p["account"] == false { "invited".into() } else { word("state") };
@@ -271,7 +307,7 @@ pub fn rules(data: &Path, change: Option<(&str, &str)>) -> Result<String> {
     let mut rules = standing::rules(&db)?;
     if let Some((what, to)) = change {
         match what {
-            "joining" => rules.joining = on_command_line(to, "open, approval, admins, closed")?,
+            "joining" => rules.joining = on_command_line(to, "anyone, open, approval, admins, closed")?,
             "rooms" => bail!("who can make rooms belongs to a role now, for example: crosstalk hub roles member rooms off"),
             "domains" => rules.domains = if to == "any" { vec![] } else { to.split(',').map(str::to_string).collect() },
             "everyone" => rules.everyone = match to { "on" => true, "off" => false, _ => bail!("everyone can be on or off") },
@@ -313,6 +349,7 @@ fn router(data: &Path) -> Result<Router> {
         files: data.join("files"),
         uploads: tokio::sync::Semaphore::new(PARALLEL_UPLOADS),
         google: accounts::Google::from_env(),
+        github: github::GitHub::from_env(),
         hosted: std::env::var("CROSSTALK_HOSTED").is_ok_and(|v| ["1", "true", "yes"].contains(&v.trim())),
     });
     let janitor = hub.clone();
@@ -337,6 +374,7 @@ fn router(data: &Path) -> Result<Router> {
         .route("/api/files", post(upload))
         .route("/api/files/{id}", get(download))
         .merge(accounts::routes())
+        .merge(github::routes())
         .merge(people::routes())
         .merge(rooms::routes())
         .merge(friends::routes())
@@ -355,6 +393,7 @@ fn keep_days() -> Option<u64> {
 fn expire_files(hub: &Hub) -> Result<()> {
     let db = hub.db.lock().unwrap();
     waiting::expire(&db)?;
+    github::expire(&db, &hub.github)?;
     if let Some(days) = keep_days() {
         db.execute("DELETE FROM messages WHERE ts < ?1", [now().saturating_sub(days * 86_400)])?;
     }
@@ -404,7 +443,7 @@ async fn art(UrlPath(name): UrlPath<String>) -> Result<Response, Fail> {
 /// The friend-side programs. Public: they hold no secrets, and joining needs an invite.
 async fn program(UrlPath(name): UrlPath<String>) -> Result<Response, Fail> {
     // Only these names ever reach the filesystem.
-    if !["crosstalk-mac.tar.gz", "crosstalk.exe", "SHA256SUMS"].contains(&name.as_str()) {
+    if !["crosstalk-mac.tar.gz", "crosstalk.exe", "SHA256SUMS", crate::update::LIST, crate::update::SIGNATURE].contains(&name.as_str()) {
         return Err(fail(StatusCode::NOT_FOUND, "no such download"));
     }
     let dir = std::env::var_os("CROSSTALK_DOWNLOADS").map(PathBuf::from).unwrap_or_else(|| "/usr/local/share/crosstalk".into());
@@ -431,7 +470,7 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
     if people::referral(&db, &req.code)?.is_some() {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "this link is for signing up: the user opens it in a browser, signs in with Google and gets a setup prompt with their own invite",
+            "this link is for signing up: the user opens it in a browser, signs in and gets a setup prompt with their own invite",
         ));
     }
     let (name, inviter, room): (String, String, String) = db
@@ -805,7 +844,7 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
     hub.conns
         .lock()
         .unwrap()
-        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, answers: None, per_friend: false, acks: HashMap::new(), post: post.clone() });
+        .insert(me.clone(), Conn { serial, out: tx, listening: false, sessions: vec![], unread: HashMap::new(), limit: None, answers: None, per_friend: false, shares: false, background: None, asks: vec![], version: None, updates: None, acks: HashMap::new(), post: post.clone() });
     let mut tick = tokio::time::interval(Duration::from_secs(20));
     let mut heard = Instant::now();
     // One message goes at a time, so they arrive in order and each is confirmed.
@@ -880,6 +919,15 @@ async fn connection(hub: App, me: String, auth: HeaderMap, mut sock: WebSocket) 
                 if let Ok(l) = serde_json::from_value(v["limit"].clone()) { c.limit = Some(l); }
                 if let Some(a) = v["answers"].as_bool() { c.answers = Some(a); }
                 c.per_friend |= v["per_friend"] == true;
+                c.shares |= v["shares"] == true;
+                if let Some(b) = serde_json::from_value::<Background>(v["background"].clone()).ok().filter(Background::makes_sense) { c.background = Some(b); }
+                if let Ok(mut names) = serde_json::from_value::<Vec<String>>(v["asks"].clone()) {
+                    names.retain(|n| valid_name(n));
+                    names.truncate(20);
+                    c.asks = names;
+                }
+                if let Some(n) = v["version"].as_str().filter(|n| crate::update::parse(n).is_some()) { c.version = Some(n.into()); }
+                if let Some(u) = v["updates"].as_bool() { c.updates = Some(u); }
                 post.notify_one();
             }
         }

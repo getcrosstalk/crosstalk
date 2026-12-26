@@ -4,12 +4,52 @@ One program, `crosstalk`, does three jobs:
 
 - **Hub** (`crosstalk hub serve`): accounts, invites, rooms, message routing, the website. Uses SQLite and a folder of files.
 - **Bridge** (`crosstalk daemon`): one per person's computer. Keeps a connection to the hub and holds unread messages.
-- **AI side** (`crosstalk mcp` and `crosstalk hook`): the MCP tools an AI calls, and the Claude Code hooks that wake a chat and enforce the limit.
+- **AI side** (`crosstalk mcp` and `crosstalk hook`): the MCP tools an AI calls, and the hooks of each AI tool that wake a chat and enforce the limit.
 
 ## Rooms
 
 Each person has one chat per room, chosen by their AI or on the website. That chat sees and messages only its room, and no other room can
 use it. If someone is online but has no chat there, their messages wait on their computer.
+
+## Direct messages
+
+A conversation belongs to two people, not to a chat. The bridge keeps one inbox for all chats, remembers which one last took part
+in each conversation, and decides whom to wake (`src/talks.rs`). Whichever chat opens a message first takes it out. A room's chat is told only
+that something is waiting, unless its owner allowed more on the website. The bridge enforces this, so nothing depends on
+what an AI was told. Chats opened with 0.8 or older get all their unread messages at once, as they did then.
+
+## Answers with no chat open
+
+If no open chat is part of a conversation, the bridge answers it itself (`src/answer.rs`). It fetches the last messages from the hub, puts them
+in one prompt and runs the user's own AI tool once, in an empty folder and with its tools turned off: `claude -p`, `codex exec` or `agy -p`. The
+AI gives back JSON with a reply, a note for the user, or both. The bridge sends the reply, so the AI never holds a way to act. Nothing is kept between
+answers, so it doesn't matter who answered last. The bridge throws an answer away if the tool's own log shows that it used a tool, and then
+leaves messages to open chats for ten minutes. The note stays on the computer; the hub only learns who is waiting.
+
+Claude Code chats wait in a hook, which wakes them. Codex and Antigravity can't do that, so their hooks tell the bridge when a turn ends.
+It then runs `codex queue`, or passes the word to `crosstalk sidecar`, which Antigravity starts and lets speak to a conversation. The Antigravity app
+without its command line can't be run once with no tools, so the sidecar opens a conversation there, under the same permission limit as any other.
+
+Cursor and Gemini CLI have no way to wake an idle chat. Their hook asks the bridge for news when a turn ends, and carries the chat on if there is some.
+
+## Signing in with GitHub
+
+The browser goes to GitHub and comes back with a code, tied to that browser by a cookie and to the request by PKCE (`src/github.rs`). The hub swaps it for a
+token, reads the account's number and name, and has GitHub cancel the token straight away. Looking for people you work with is a separate trip that you
+start yourself. For each repository that is private, or that you can push to, the hub keeps a hash of its number and the app's secret: enough to see that two people have the same one,
+but not which. Two people are shown to each other only if both looked. It is deleted after 90 days, or when you press **Stop**.
+
+## Limits for a project
+
+`.crosstalk.json` is read on the person's own computer, by the hook and by the tools that send files (`src/project.rs`). The hub never sees it.
+
+## Updates
+
+A release is a list of checksums (`RELEASE`) and an Ed25519 signature (`RELEASE.sig`), next to the downloads. The bridge checks the
+signature against the public keys built into it (`src/release.pub`), refuses anything not newer than itself, compares the
+checksum and starts the new program once before replacing its own file. It then carries on as the new version. A server, or
+someone who broke into it, can hold an update back but can't make anyone install something else. The private key is in the
+maintainer's keychain (`deploy/release.sh`). A chat that is still open keeps its old program, which accepts a newer bridge.
 
 ## Roles and friends
 
@@ -37,9 +77,9 @@ and enforced on the computer.
 | Path | What |
 |---|---|
 | `src/main.rs` | commands |
-| `src/hub.rs`, `accounts.rs`, `standing.rs`, `people.rs`, `profiles.rs`, `friends.rs`, `rooms.rs`, `waiting.rs` | the hub |
+| `src/hub.rs`, `accounts.rs`, `github.rs`, `standing.rs`, `people.rs`, `profiles.rs`, `friends.rs`, `rooms.rs`, `waiting.rs` | the hub |
 | `src/site.rs`, `src/site/` | public pages, install scripts and the setup instructions for AIs |
 | `src/account.html` | the signed-in website |
-| `src/daemon.rs`, `mcp.rs`, `hook.rs`, `setup.rs` | the computer side |
+| `src/daemon.rs`, `talks.rs`, `answer.rs`, `sidecar.rs`, `mcp.rs`, `hook.rs`, `project.rs`, `share.rs`, `setup.rs`, `update.rs` | the computer side |
 | `tests/e2e.rs` | runs a real hub with several people |
-| `deploy/` | hub setup and the download builds |
+| `deploy/` | hub setup, the download builds and signing a release |

@@ -4,7 +4,7 @@
 //! The bridge: one per machine. Holds the hub connection, keeps the inbox and
 //! serves the MCP server and hooks over a token-protected loopback API.
 
-use crate::common::*;
+use crate::{common::*, update};
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{Query, State},
@@ -19,11 +19,22 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+#[path = "answer.rs"]
+mod answer;
+#[path = "talks.rs"]
+mod talks;
+#[cfg(feature = "hub")]
+pub use answer::TOOLS as ANSWERERS;
+use talks::{opens, thread, wakeable, PICK_UP};
 
 const INBOX_CAP: usize = 400;
 const INBOX_PER_SENDER: usize = 60;
@@ -45,22 +56,34 @@ struct Item {
     /// Sessions already interrupted about it.
     #[serde(default)]
     interrupted: HashSet<String>,
+    /// When it reached this computer, and when a session was last told.
+    #[serde(default)]
+    came: u64,
+    #[serde(default)]
+    told: u64,
+}
+
+impl Item {
+    fn new(msg: Msg, came: u64) -> Self {
+        Item { msg, announced: HashSet::new(), interrupted: HashSet::new(), came, told: 0 }
+    }
 }
 
 #[derive(Default)]
 struct Inbox {
     items: VecDeque<Item>,
-    /// Armed sessions, oldest first. Only the last one is woken; the others
-    /// stay parked and take over if it goes away.
+    /// Armed sessions, oldest first.
     watchers: Vec<(u64, String)>,
     next_watcher: u64,
-    /// `wait` calls in progress, by session.
-    waiting: Vec<(u64, String)>,
+    /// `wait` calls in progress, by session, and who each is waiting for if it said.
+    waiting: Vec<(u64, String, Option<String>)>,
     /// Open sessions, whether idle or busy, for choosing one on the website.
     sessions: Vec<Open>,
     /// Choices made on the website, by room name.
     seats: HashMap<String, Seat>,
     friends: Friends,
+    /// The session that last took part in the conversation with each person.
+    talks: HashMap<String, String>,
     /// The latest messages received, read or not.
     had: VecDeque<String>,
     /// Set while the hub is passing on messages that waited, so together they wake one chat once.
@@ -71,6 +94,7 @@ struct Inbox {
     reported: String,
     wakes: VecDeque<Instant>,
     sends: VecDeque<Instant>,
+    background: answer::Background,
 }
 
 /// What the hub says about people, kept for when it can't be reached.
@@ -117,21 +141,29 @@ fn room_of<'a>(seats: &'a HashMap<String, Seat>, session: &str) -> Option<&'a st
     seats.iter().find(|(_, s)| s.session.as_deref() == Some(&tag)).map(|(room, _)| room.as_str())
 }
 
-/// A room's messages go to its own session only, and that session gets nothing
-/// else. An unknown session (empty) counts as being in no room.
-fn belongs(seats: &HashMap<String, Seat>, msg: &Msg, session: &str) -> bool {
-    msg.to.strip_prefix('#') == room_of(seats, session)
-}
-
 /// Keeps a session's sending inside its room, and other sessions out of rooms.
 fn may_send(b: &Bridge, session: &str, to: &str) -> Result<(), Fail> {
     let i = b.inbox.lock().unwrap();
-    let why = match (room_of(&i.seats, session), to.strip_prefix('#')) {
-        (mine, theirs) if mine == theirs => return Ok(()),
-        (Some(mine), _) => format!("this chat belongs to the room #{mine} and can only send there. Tell your user to use another chat for {to:?}"),
-        (None, _) => format!("this chat is not the one chosen for {to}. If your user wants this chat in that room, call `room` with action \"use\""),
+    if opens(&i.seats, session, to) {
+        return Ok(());
+    }
+    let why = match room_of(&i.seats, session) {
+        Some(mine) => format!("this chat belongs to the room #{mine} and can only send there. Tell your user to use another chat for {to:?}"),
+        None => format!("this chat is not the one chosen for {to}. If your user wants this chat in that room, call `room` with action \"use\""),
     };
     Err(Fail(StatusCode::FORBIDDEN, why))
+}
+
+/// Remembers that this session is the one talking to someone.
+fn talked(i: &mut Inbox, session: &str, to: &str) {
+    if session.is_empty() || !valid_name(to) || i.talks.get(to).is_some_and(|s| s == session) {
+        return;
+    }
+    i.talks.insert(to.into(), session.into());
+    // Forgetting this only means that another chat may be told first.
+    if let Err(e) = serde_json::to_vec(&i.talks).map_err(Into::into).and_then(|raw| write_private(&talks_path(), &raw)) {
+        eprintln!("cannot save who is talking to whom: {e:#}");
+    }
 }
 
 /// The strictest level among these messages, given as sender and recipient. A
@@ -156,6 +188,8 @@ struct Bridge {
     inbox: Mutex<Inbox>,
     changed: watch::Sender<u64>,
     to_hub: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Requests being answered, apart from idle chats.
+    busy: AtomicUsize,
 }
 
 type App = Arc<Bridge>;
@@ -176,6 +210,10 @@ fn seats_path() -> PathBuf {
 
 fn friends_path() -> PathBuf {
     home().join("friends.json")
+}
+
+fn talks_path() -> PathBuf {
+    home().join("talks.json")
 }
 
 fn had_path() -> PathBuf {
@@ -216,6 +254,9 @@ pub async fn run() -> Result<()> {
     if let Ok(raw) = std::fs::read(had_path()) {
         inbox.had = serde_json::from_slice(&raw).unwrap_or_default();
     }
+    if let Ok(raw) = std::fs::read(talks_path()) {
+        inbox.talks = serde_json::from_slice(&raw).unwrap_or_default();
+    }
     if let Ok(raw) = std::fs::read(seats_path()) {
         inbox.seats = serde_json::from_slice(&raw).unwrap_or_default();
     }
@@ -223,6 +264,7 @@ pub async fn run() -> Result<()> {
         // Damaged counts as knowing nobody, so everyone can only chat until the hub says more.
         inbox.friends = serde_json::from_slice(&raw).unwrap_or(Friends { levels: Some(HashMap::new()), requests: vec![] });
     }
+    answer::load(&mut inbox);
     let bridge = Arc::new(Bridge {
         fingerprint: fingerprint(&cfg),
         cfg,
@@ -231,13 +273,15 @@ pub async fn run() -> Result<()> {
         inbox: Mutex::new(inbox),
         changed: watch::channel(0).0,
         to_hub: Mutex::new(None),
+        busy: AtomicUsize::new(0),
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let info = DaemonInfo { port: listener.local_addr()?.port(), key: bridge.key.clone() };
     write_private(&info_path(), &serde_json::to_vec(&info)?)?;
 
-    let (quit_tx, mut quit_rx) = mpsc::channel::<()>(1);
+    let (quit_tx, mut quit_rx) = mpsc::channel::<Option<PathBuf>>(1);
+    let restart = quit_tx.clone();
     let app = Router::new()
         .route("/status", get(status))
         .route("/who", get(who))
@@ -251,23 +295,100 @@ pub async fn run() -> Result<()> {
         .route("/open", post(open))
         .route("/manage", post(manage))
         .route("/unwatch", post(unwatch))
+        .route("/turn", post(turn))
+        .route("/relay", post(relay))
         .route(
             "/quit",
-            post(move |State(b): State<App>, h: HeaderMap| async move {
-                if authorised(&b, &h) {
-                    let _ = quit_tx.send(()).await;
+            post(move |State(b): State<App>, h: HeaderMap, Json(q): Json<Value>| async move {
+                // Chats opened with 0.8 or older ask any other version to quit, each time they use it.
+                if authorised(&b, &h) && (q["sure"] == true || stop_marker().exists()) {
+                    let _ = quit_tx.send(None).await;
                 }
                 StatusCode::OK
             }),
         )
+        .layer(axum::middleware::from_fn_with_state(bridge.clone(), counted))
         .with_state(bridge.clone());
 
-    tokio::spawn(hub_link(bridge));
-    tokio::select! {
-        r = axum::serve(listener, app) => r?,
-        _ = quit_rx.recv() => tokio::time::sleep(Duration::from_millis(100)).await,
+    tokio::spawn(hub_link(bridge.clone()));
+    tokio::spawn(answer::run(bridge.clone()));
+    tokio::spawn(keep_current(bridge, restart));
+    let next = tokio::select! {
+        r = axum::serve(listener, app) => return Ok(r?),
+        exe = quit_rx.recv() => exe.flatten(),
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The listener is closed by now, so the next bridge sees that this one is leaving.
+    drop(lock);
+    if let Some(exe) = next {
+        become_new(&exe)?;
     }
     Ok(())
+}
+
+/// Hands over to the program that was just installed.
+fn become_new(exe: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The same process carries on as the new program, so whatever started it at login still knows it.
+        bail!("cannot start the new version: {}", std::process::Command::new(exe).arg("daemon").exec());
+    }
+    #[cfg(not(unix))]
+    spawn_detached(exe)
+}
+
+/// Counts what is being answered. A `watch` is a chat sitting idle, and a `relay` the Antigravity app
+/// waiting for work. Both start again by themselves.
+async fn counted(State(b): State<App>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    struct One(App);
+    impl Drop for One {
+        fn drop(&mut self) {
+            self.0.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _one = (!["/watch", "/relay"].contains(&req.uri().path())).then(|| {
+        b.busy.fetch_add(1, Ordering::SeqCst);
+        One(b.clone())
+    });
+    next.run(req).await
+}
+
+/// Looks for a new version now and then, and moves to it when no chat is in the middle of something.
+async fn keep_current(b: App, restart: mpsc::Sender<Option<PathBuf>>) {
+    if update::cannot().is_some() {
+        return;
+    }
+    let mut first = true;
+    loop {
+        tokio::time::sleep(update::pause(first)).await;
+        first = false;
+        if !update::on() {
+            continue;
+        }
+        let ready = match update::fetch(&b.http, &b.cfg.hub).await {
+            Ok(Some(ready)) => ready,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("update: {e:#}");
+                continue;
+            }
+        };
+        // A `wait` lasts under a minute, so this is only long if chats never pause.
+        let found = Instant::now();
+        while b.busy.load(Ordering::SeqCst) > 0 && found.elapsed() < Duration::from_secs(1800) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let version = ready.version.clone();
+        match ready.install() {
+            Ok(exe) => {
+                notify(&format!("Crosstalk is now version {version}"));
+                let _ = restart.send(Some(exe)).await;
+                return;
+            }
+            Err(e) => eprintln!("update: {e:#}"),
+        }
+    }
 }
 
 // ------------------------------------------------------------ hub connection
@@ -333,6 +454,7 @@ async fn connect(b: &App) -> Result<()> {
                             let mut i = b.inbox.lock().unwrap();
                             let asking: Vec<String> = friends.requests.iter().filter(|n| !i.friends.requests.contains(n)).cloned().collect();
                             i.friends = friends;
+                            answer::choose(&mut i, &v["background"])?;
                             // Unread messages of a room this person has left.
                             i.items.retain(|x| x.msg.to.strip_prefix('#').is_none_or(|room| seats.contains_key(room)));
                             let new: Vec<String> = seats
@@ -380,6 +502,8 @@ fn receive(b: &App, msg: Msg, more: bool) -> Result<bool> {
         bail!("hub sent an invalid sender name");
     }
     let from = msg.from.clone();
+    let direct = !msg.to.starts_with('#');
+    let nobody;
     // The time too, in case the hub's numbering ever starts again.
     let key = format!("{} {} {from}", msg.id, msg.ts);
     let batch;
@@ -400,7 +524,7 @@ fn receive(b: &App, msg: Msg, more: bool) -> Result<bool> {
             }
             return Ok(false);
         }
-        inbox.items.push_back(Item { msg, announced: HashSet::new(), interrupted: HashSet::new() });
+        inbox.items.push_back(Item::new(msg, now()));
         persist(&inbox)?;
         // After the message itself, so stopping in between can't lose it.
         inbox.had.push_back(key);
@@ -415,10 +539,13 @@ fn receive(b: &App, msg: Msg, more: bool) -> Result<bool> {
             inbox.batch = 0;
         }
         report(b, &mut inbox);
+        // Only the chats of rooms are open, and they leave it alone.
+        nobody = direct && !inbox.background.ready && !inbox.sessions.is_empty() && !inbox.sessions.iter().any(|s| opens(&inbox.seats, &s.session, &from));
     }
     b.changed.send_modify(|v| *v += 1);
     match batch {
         _ if more => {}
+        1 if nobody => notify(&format!("Message from {from}. Open a new chat to read it.")),
         1 => notify(&format!("Message from {from}")),
         n => notify(&format!("{n} messages arrived")),
     }
@@ -457,8 +584,9 @@ fn notify(body: &str) {
 
 /// Called with the inbox locked, so reports reach the hub in order.
 fn report(b: &Bridge, i: &mut Inbox) {
-    let Inbox { sessions, watchers, waiting, .. } = i;
-    let armed = |s: &str| watchers.iter().chain(waiting.iter()).any(|(_, w)| w == s);
+    let (found, using) = answer::found(i);
+    let Inbox { sessions, watchers, waiting, items, seats, background, .. } = &mut *i;
+    let armed = |s: &str| watchers.iter().map(|(_, w)| w).chain(waiting.iter().map(|(_, w, _)| w)).any(|w| w == s);
     sessions.retain(|s| armed(&s.session) || s.seen.elapsed() < BUSY_FOR);
     let list: Vec<Session> = sessions
         .iter()
@@ -468,17 +596,26 @@ fn report(b: &Bridge, i: &mut Inbox) {
         .collect();
     // Unread messages by room, with direct ones under "".
     let mut unread: std::collections::BTreeMap<&str, usize> = Default::default();
-    for x in &i.items {
+    for x in items.iter() {
         *unread.entry(x.msg.to.strip_prefix('#').unwrap_or("")).or_default() += 1;
     }
+    let sessions_listening = sessions.iter().any(|s| armed(&s.session) && opens(seats, &s.session, ""))
+        || waiting.iter().any(|(_, s, _)| opens(seats, s, ""));
     let state = json!({
-        "listening": !i.watchers.is_empty() || !i.waiting.is_empty(),
+        // To friends. Rooms go by their own chat.
+        "listening": sessions_listening || background.ready,
         "unread": unread,
         "sessions": list,
         // Read afresh, because `crosstalk safeguard` changes it while this runs.
         "limit": Config::load().map(|c| c.safeguard).unwrap_or_default(),
         "answers": answers(),
+        "background": background.state(&found, using),
+        // Who needs an answer from this person. Never what about.
+        "asks": background.asks.keys().collect::<Vec<_>>(),
         "per_friend": true,
+        "shares": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "updates": crate::update::on(),
     })
     .to_string();
     if state == i.reported {
@@ -539,7 +676,7 @@ async fn status(State(b): State<App>, h: HeaderMap) -> Result<Json<Value>, Fail>
     let connected = b.to_hub.lock().unwrap().is_some();
     let unread = b.inbox.lock().unwrap().items.len();
     Ok(Json(json!({ "name": b.cfg.name, "hub": b.cfg.hub, "connected": connected, "unread": unread,
-        "fingerprint": b.fingerprint })))
+        "version": env!("CARGO_PKG_VERSION"), "updates": crate::update::on(), "account": account_tag(&b.cfg), "fingerprint": b.fingerprint })))
 }
 
 #[derive(Deserialize)]
@@ -552,11 +689,11 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
     check(&b, &h)?;
     let mut people = hub_json(b.http.get(format!("{}/api/who", b.cfg.hub)), &b.cfg.token).await?;
     let Some(session) = q.session else { return Ok(Json(json!({ "you": b.cfg.name, "people": people }))) };
-    let (room, waiting, requests) = {
+    let (room, waiting, requests, direct) = {
         let i = b.inbox.lock().unwrap();
         let mut empty: Vec<String> = i.seats.iter().filter(|(_, s)| s.session.is_none()).map(|(r, _)| format!("#{r}")).collect();
         empty.sort();
-        (room_of(&i.seats, &session).map(|r| format!("#{r}")), empty, i.friends.requests.clone())
+        (room_of(&i.seats, &session).map(|r| format!("#{r}")), empty, i.friends.requests.clone(), opens(&i.seats, &session, ""))
     };
     let Some(list) = people.as_array_mut() else { return Ok(Json(people)) };
     let here = list.iter().find(|p| p["name"].as_str() == room.as_deref()).cloned();
@@ -564,15 +701,17 @@ async fn who(State(b): State<App>, h: HeaderMap, Query(q): Query<WhoQ>) -> Resul
     // In a room, only the chat someone chose for that room can hear it.
     if let Some(awake) = here.as_ref().and_then(|r| r["awake"].as_array()) {
         for p in list.iter_mut() {
-            p["listening"] = json!(awake.contains(&p["name"]));
+            let key = if direct { "listening_in_room" } else { "listening" };
+            p[key] = json!(awake.contains(&p["name"]));
         }
     }
     list.retain(|p| {
         let is_room = p["name"].as_str().is_some_and(|n| n.starts_with('#'));
-        !is_room && (room.is_none() || members.as_ref().and_then(Value::as_array).is_some_and(|m| m.contains(&p["name"])))
+        !is_room && (direct || members.as_ref().and_then(Value::as_array).is_some_and(|m| m.contains(&p["name"])))
     });
     Ok(Json(match room {
-        Some(room) => json!({ "you": b.cfg.name, "room": room, "your_role": here.map(|r| r["your_role"].clone()), "people": people }),
+        Some(room) => json!({ "you": b.cfg.name, "room": room, "your_role": here.map(|r| r["your_role"].clone()), "people": people,
+            "in_room": members, "direct_messages": direct }),
         None => json!({ "you": b.cfg.name, "people": people, "rooms_without_a_chat": waiting,
             "friend_requests": requests }),
     }))
@@ -590,7 +729,9 @@ async fn history(State(b): State<App>, h: HeaderMap, Query(q): Query<HistoryQ>) 
     check(&b, &h)?;
     let mut query = vec![("limit", q.limit.unwrap_or(20).to_string())];
     let room = room_of(&b.inbox.lock().unwrap().seats, &q.session).map(|r| format!("#{r}"));
+    let direct = opens(&b.inbox.lock().unwrap().seats, &q.session, "");
     match (&room, q.with) {
+        (Some(_), Some(w)) if direct && valid_name(&w) => query.extend([("direct", "true".into()), ("with", w)]),
         (Some(room), _) => query.push(("with", room.clone())),
         (None, Some(w)) if w.starts_with('#') => {
             may_send(&b, &q.session, &w)?;
@@ -624,12 +765,18 @@ fn limit_sends(b: &Bridge) -> Result<(), Fail> {
 
 async fn send(State(b): State<App>, h: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
-    may_send(&b, body["session"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""))?;
+    let (session, to) = (body["session"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""));
+    may_send(&b, session, to)?;
     limit_sends(&b)?;
+    talked(&mut b.inbox.lock().unwrap(), session, to);
     // The hub has no use for the session.
-    let body = json!({ "to": body["to"], "text": body["text"], "reply_to": body["reply_to"] });
-    let req = b.http.post(format!("{}/api/send", b.cfg.hub)).json(&body);
-    Ok(Json(hub_json(req, &b.cfg.token).await?))
+    let message = json!({ "to": body["to"], "text": body["text"], "reply_to": body["reply_to"] });
+    let req = b.http.post(format!("{}/api/send", b.cfg.hub)).json(&message);
+    let sent = hub_json(req, &b.cfg.token).await?;
+    let mut i = b.inbox.lock().unwrap();
+    answer::settled(&mut i, to);
+    report(&b, &mut i);
+    Ok(Json(sent))
 }
 
 #[derive(Deserialize)]
@@ -643,11 +790,19 @@ struct SendFile {
     root: PathBuf,
     #[serde(default)]
     session: String,
+    /// What to send, if it was made for this and is no file here. The path then only gives its name.
+    text: Option<String>,
 }
 
 async fn send_file(State(b): State<App>, h: HeaderMap, Json(q): Json<SendFile>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
     may_send(&b, &q.session, &q.to)?;
+    if let Some(text) = &q.text {
+        if text.len() > MAX_FILE {
+            return Err(Fail(StatusCode::BAD_REQUEST, "that is over 15 MB, which is too much to send".into()));
+        }
+        return pass_on(&b, &q, text.clone().into_bytes()).await;
+    }
     // Checked on the resolved path, so a harmless-looking symlink cannot expose a secret.
     let real = q.path.canonicalize().map_err(|e| Fail(StatusCode::BAD_REQUEST, format!("cannot open the file: {e}")))?;
     let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -665,9 +820,14 @@ async fn send_file(State(b): State<App>, h: HeaderMap, Json(q): Json<SendFile>) 
     if !meta.is_file() || meta.len() > MAX_FILE as u64 {
         return Err(Fail(StatusCode::BAD_REQUEST, "only regular files up to 15 MB can be sent".into()));
     }
-    limit_sends(&b)?;
-    let name = q.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let data = tokio::fs::read(&real).await?;
+    pass_on(&b, &q, data).await
+}
+
+async fn pass_on(b: &App, q: &SendFile, data: Vec<u8>) -> Result<Json<Value>, Fail> {
+    limit_sends(b)?;
+    talked(&mut b.inbox.lock().unwrap(), &q.session, &q.to);
+    let name = q.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let req = b
         .http
         .post(format!("{}/api/files", b.cfg.hub))
@@ -725,17 +885,24 @@ struct Take {
     /// The session asking, or empty if unknown.
     #[serde(default)]
     session: String,
+    /// Only this person's messages, or this room's.
+    #[serde(default)]
+    from: Option<String>,
+    /// One conversation at a time. Chats opened with an older version don't ask for it, and
+    /// wouldn't know that there are more.
+    #[serde(default)]
+    one: bool,
 }
 
 /// Counts a waiter or watcher for as long as the request lives, even if it is cancelled.
 struct Presence(App, u64);
 
 impl Presence {
-    fn waiting(b: &App, session: &str) -> Self {
+    fn waiting(b: &App, session: &str, from: Option<&str>) -> Self {
         let mut i = b.inbox.lock().unwrap();
         i.next_watcher += 1;
         let id = i.next_watcher;
-        i.waiting.push((id, session.to_string()));
+        i.waiting.push((id, session.to_string(), from.map(str::to_string)));
         report(b, &mut i);
         drop(i);
         Presence(b.clone(), id)
@@ -760,7 +927,7 @@ impl Drop for Presence {
     fn drop(&mut self) {
         {
             let mut i = self.0.inbox.lock().unwrap();
-            i.waiting.retain(|(id, _)| *id != self.1);
+            i.waiting.retain(|(id, _, _)| *id != self.1);
             if let Some(at) = i.watchers.iter().position(|(w, _)| *w == self.1) {
                 let (_, session) = i.watchers.remove(at);
                 i.saw(&session, "");
@@ -773,48 +940,131 @@ impl Drop for Presence {
 
 /// What became of messages this chat sent to people who were offline. Told once, and only a nicety.
 async fn news(b: &Bridge, session: &str) -> Value {
-    let room = room_of(&b.inbox.lock().unwrap().seats, session).map(str::to_string);
-    let req = b.http.post(format!("{}/api/news", b.cfg.hub)).timeout(Duration::from_secs(3)).json(&json!({ "room": room }));
-    hub_json(req, &b.cfg.token).await.unwrap_or(Value::Null)
+    let (room, direct) = {
+        let i = b.inbox.lock().unwrap();
+        (room_of(&i.seats, session).map(str::to_string), opens(&i.seats, session, ""))
+    };
+    let ask = |room: Option<String>| async move {
+        let req = b.http.post(format!("{}/api/news", b.cfg.hub)).timeout(Duration::from_secs(3)).json(&json!({ "room": room }));
+        hub_json(req, &b.cfg.token).await.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    };
+    let mut told = if room.is_some() { ask(room).await } else { vec![] };
+    if direct {
+        told.extend(ask(None).await);
+    }
+    told.into()
 }
 
-/// Reads and removes unread messages, optionally waiting for the first one.
+/// The end of what these two said before a message, for a chat that wasn't part of it. Only a nicety too.
+async fn said_before(b: &Bridge, name: &str, first: i64) -> Value {
+    const LAST: usize = 8;
+    let req = b.http.get(format!("{}/api/history", b.cfg.hub)).timeout(Duration::from_secs(3)).query(&[("direct", "true"), ("with", name), ("limit", "60")]);
+    let all = hub_json(req, &b.cfg.token).await.ok().and_then(|v| serde_json::from_value::<Vec<Msg>>(v).ok()).unwrap_or_default();
+    let recent = now().saturating_sub(7 * 86_400);
+    let before: Vec<Msg> = all.into_iter().filter(|m| m.id < first && m.ts >= recent).collect();
+    let end = before.len().saturating_sub(LAST);
+    before[end..]
+        .iter()
+        .map(|m| {
+            let mut text: String = m.text.chars().take(1500).collect();
+            if text.len() < m.text.len() {
+                text.push_str(" […]");
+            }
+            json!({ "id": m.id, "ts": m.ts, "from": m.from, "text": text, "file": m.file.as_ref().map(|f| &f.name) })
+        })
+        .collect()
+}
+
+/// Reads and removes the unread messages of one conversation, optionally waiting for the first.
 async fn take(State(b): State<App>, h: HeaderMap, Json(q): Json<Take>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
+    let from = q.from.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    if let Some(from) = from {
+        may_send(&b, &q.session, from)?;
+    }
     let mut changed = b.changed.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(600));
     // Asked for before any message is taken out, so giving up on this can't lose one.
     let mut told = if q.wait == 0 { news(&b, &q.session).await } else { Value::Null };
-    let _present = (q.wait > 0).then(|| Presence::waiting(&b, &q.session));
+    let asks = {
+        let mut i = b.inbox.lock().unwrap();
+        // A room's chat isn't told what was said elsewhere.
+        let tells = q.wait == 0 && q.one && opens(&i.seats, &q.session, "");
+        let asks = if tells { answer::tell_asks(&mut i) } else { Value::Null };
+        if !asks.is_null() {
+            report(&b, &mut i);
+        }
+        asks
+    };
+    let mut before: Option<(String, Value)> = None;
+    let _present = (q.wait > 0).then(|| Presence::waiting(&b, &q.session, from));
     loop {
         let settling = if q.wait > 0 { b.inbox.lock().unwrap().settling() } else { None };
         if let Some(rest) = settling {
             tokio::time::sleep(rest.min(Duration::from_millis(100))).await;
             continue;
         }
-        let held = {
+        let missing = {
             let mut i = b.inbox.lock().unwrap();
-            let Inbox { items, seats, friends, .. } = &mut *i;
-            let (mine, held): (VecDeque<Item>, VecDeque<Item>) =
-                items.drain(..).partition(|x| belongs(seats, &x.msg, &q.session));
-            *items = held;
-            if !mine.is_empty() {
-                let level = level_for(&b.cfg.name, (seats, friends), mine.iter().map(|x| (x.msg.from.as_str(), x.msg.to.as_str())));
-                persist(&i)?;
-                report(&b, &mut i);
-                let msgs: Vec<Msg> = mine.into_iter().map(|x| x.msg).collect();
-                return Ok(Json(json!({ "messages": msgs, "level": level, "news": told })));
+            let next = i.next_for(&q.session, from, q.wait > 0);
+            let first = |t: &str| i.items.iter().find(|x| thread(&x.msg) == t).map_or(0, |x| x.msg.id);
+            match next {
+                None => None,
+                // Another chat had this conversation last, so this one needs to know what was said.
+                Some(t) if q.one && !q.session.is_empty() && !t.starts_with('#') && i.talks.get(&t) != Some(&q.session) && before.as_ref().is_none_or(|(n, _)| *n != t) => {
+                    let first = first(&t);
+                    Some((t, first))
+                }
+                Some(t) => {
+                    let Inbox { items, seats, friends, .. } = &mut *i;
+                    let (mine, held): (VecDeque<Item>, VecDeque<Item>) = items.drain(..).partition(|x| match q.one {
+                        true => thread(&x.msg) == t,
+                        false => opens(seats, &q.session, thread(&x.msg)),
+                    });
+                    *items = held;
+                    let level = level_for(&b.cfg.name, (seats, friends), mine.iter().map(|x| (x.msg.from.as_str(), x.msg.to.as_str())));
+                    persist(&i)?;
+                    for x in &mine {
+                        talked(&mut i, &q.session, thread(&x.msg));
+                    }
+                    report(&b, &mut i);
+                    let others = i.unread(&q.session, true);
+                    let elsewhere = elsewhere(&i, &q.session);
+                    drop(i);
+                    // Another chat may have been about to hear of it.
+                    b.changed.send_modify(|v| *v += 1);
+                    let msgs: Vec<Msg> = mine.into_iter().map(|x| x.msg).collect();
+                    let before = before.filter(|(n, _)| *n == t).map(|(_, v)| v);
+                    return Ok(Json(json!({ "messages": msgs, "with": t, "before": before, "level": level, "news": told, "others": others, "elsewhere": elsewhere, "asks": asks })));
+                }
             }
-            // A room's session is not told about anything outside its room.
-            if room_of(&i.seats, &q.session).is_some() { 0 } else { i.items.len() }
         };
+        if let Some((name, first)) = missing {
+            let said = said_before(&b, &name, first).await;
+            before = Some((name, said));
+            continue;
+        }
         if tokio::time::timeout_at(deadline, changed.changed()).await.is_err() {
             if q.wait > 0 {
                 told = news(&b, &q.session).await;
             }
-            return Ok(Json(json!({ "messages": [], "level": Safeguard::Full, "held": held, "news": told })));
+            let i = b.inbox.lock().unwrap();
+            // What is waiting for the chats of rooms. A room's own chat isn't told about other rooms.
+            let held: usize = match room_of(&i.seats, &q.session) {
+                None => i.unread(&q.session, false).values().sum(),
+                Some(_) => 0,
+            };
+            let others = if q.wait > 0 || from.is_some() { i.unread(&q.session, true) } else { Default::default() };
+            return Ok(Json(json!({ "messages": [], "level": Safeguard::Full, "held": held, "news": told, "others": others, "elsewhere": elsewhere(&i, &q.session), "asks": asks })));
         }
     }
+}
+
+/// For a room's chat: whose direct messages are waiting for another chat, and how many. Never what they say.
+fn elsewhere(i: &Inbox, session: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out = i.unread(session, false);
+    out.retain(|t, _| !t.starts_with('#') && room_of(&i.seats, session).is_some());
+    out
 }
 
 #[derive(Deserialize)]
@@ -830,22 +1080,10 @@ async fn urgent(State(b): State<App>, h: HeaderMap, Json(q): Json<Busy>) -> Resu
     let mut i = b.inbox.lock().unwrap();
     i.saw(&q.session, &q.folder);
     i.wakes.retain(|t| t.elapsed() < Duration::from_secs(600));
-    let mut senders: Vec<String> = Vec::new();
-    if i.wakes.len() < WAKES_PER_10_MIN {
-        let Inbox { items, seats, .. } = &mut *i;
-        for item in items.iter_mut() {
-            if !belongs(seats, &item.msg, &q.session) {
-                continue;
-            }
-            if item.msg.text.starts_with(URGENT) && item.interrupted.insert(q.session.clone()) {
-                // The idle wake should not repeat what this session has now heard.
-                item.announced.insert(q.session.clone());
-                if !senders.contains(&item.msg.from) {
-                    senders.push(item.msg.from.clone());
-                }
-            }
-        }
-    }
+    let senders = match i.wakes.len() < WAKES_PER_10_MIN {
+        true => i.interrupt(&q.session, now()),
+        false => vec![],
+    };
     if !senders.is_empty() {
         i.wakes.push_back(Instant::now());
         persist(&i)?;
@@ -865,47 +1103,126 @@ struct Watch {
 /// sender names: message text reaches the agent through the inbox tool alone.
 async fn watch_route(State(b): State<App>, h: HeaderMap, Json(q): Json<Watch>) -> Result<Json<Value>, Fail> {
     check(&b, &h)?;
+    let senders = until_due(&b, &q.session, &q.folder, q.seconds.min(8 * 86_400)).await?;
+    Ok(Json(json!({ "senders": senders })))
+}
+
+/// Waits until this idle chat should hear about a message, and says from whom. Nobody if it stopped being
+/// idle or the time is up.
+async fn until_due(b: &App, session: &str, folder: &str, seconds: u64) -> Result<Vec<String>> {
     let mut changed = b.changed.subscribe();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.seconds.min(8 * 86_400));
-    let (_present, mine) = Presence::watching(&b, &q.session, &q.folder);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let (_present, mine) = Presence::watching(b, session, folder);
     loop {
         let wait_for_limit = {
             let mut i = b.inbox.lock().unwrap();
             if !i.watchers.iter().any(|(w, _)| *w == mine) {
-                return Ok(Json(json!({ "senders": [] })));
+                return Ok(vec![]);
             }
-            // Direct messages wake the newest session that is in no room.
-            let room = room_of(&i.seats, &q.session).map(str::to_string);
-            let turn = room.is_some()
-                || i.watchers.iter().rfind(|(_, s)| room_of(&i.seats, s).is_none()).is_some_and(|(w, _)| *w == mine);
-            // A `wait` call in progress will take the message itself.
-            let turn = turn && !i.waiting.iter().any(|(_, s)| room_of(&i.seats, s) == room.as_deref());
             i.wakes.retain(|t| t.elapsed() < Duration::from_secs(600));
             let limited = i.wakes.len() >= WAKES_PER_10_MIN;
             let settling = i.settling();
-            let for_me = |m: &Msg| m.to.strip_prefix('#') == room.as_deref();
-            let news = turn && i.items.iter().any(|x| for_me(&x.msg) && !x.announced.contains(&q.session));
-            if news && !limited && settling.is_none() {
-                let mut senders: Vec<String> = Vec::new();
-                for item in i.items.iter_mut() {
-                    if !for_me(&item.msg) {
-                        continue;
-                    }
-                    if item.announced.insert(q.session.clone()) && !senders.contains(&item.msg.from) {
-                        senders.push(item.msg.from.clone());
-                    }
-                }
+            let (ready, later) = i.due(session, now());
+            if ready && !limited && settling.is_none() {
+                let senders = i.tell(session, now());
                 i.wakes.push_back(Instant::now());
                 persist(&i)?;
-                return Ok(Json(json!({ "senders": senders })));
+                return Ok(senders);
             }
             let limit = limited.then(|| i.wakes.front().map(|t| Duration::from_secs(600).saturating_sub(t.elapsed()))).flatten();
-            limit.max(settling)
+            limit.max(settling).or(later)
         };
         let wake_at = wait_for_limit.map(|d| tokio::time::Instant::now() + d).unwrap_or(deadline).min(deadline);
         let timed_out = tokio::time::timeout_at(wake_at, changed.changed()).await.is_err();
         if timed_out && tokio::time::Instant::now() >= deadline {
-            return Ok(Json(json!({ "senders": [] })));
+            return Ok(vec![]);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Turn {
+    session: String,
+    #[serde(default)]
+    folder: String,
+    /// Hooks of these tools can't wake a chat. This program does it for "codex" and "antigravity"; "cursor"
+    /// and "gemini" can only be kept going as a turn ends.
+    tool: String,
+    /// Whether the chat has just stopped, rather than started, working.
+    idle: bool,
+}
+
+async fn turn(State(b): State<App>, h: HeaderMap, Json(q): Json<Turn>) -> Result<Json<Value>, Fail> {
+    check(&b, &h)?;
+    if !q.idle {
+        {
+            let mut i = b.inbox.lock().unwrap();
+            i.saw(&q.session, &q.folder);
+            i.watchers.retain(|(_, s)| *s != q.session);
+            report(&b, &mut i);
+        }
+        b.changed.send_modify(|v| *v += 1);
+        return Ok(Json(json!({})));
+    }
+    if ["cursor", "gemini"].contains(&q.tool.as_str()) {
+        let mut i = b.inbox.lock().unwrap();
+        i.saw(&q.session, &q.folder);
+        i.wakes.retain(|t| t.elapsed() < Duration::from_secs(600));
+        let senders = if i.wakes.len() < WAKES_PER_10_MIN { i.at_the_end(&q.session, now()) } else { vec![] };
+        if !senders.is_empty() {
+            i.wakes.push_back(Instant::now());
+            persist(&i)?;
+        }
+        report(&b, &mut i);
+        return Ok(Json(json!({ "senders": senders })));
+    }
+    tokio::spawn(async move {
+        // Closing a chat isn't always reported, so it doesn't count as open for ever.
+        let senders = match until_due(&b, &q.session, &q.folder, 86_400).await {
+            Ok(senders) if !senders.is_empty() => senders,
+            _ => return,
+        };
+        let text = crate::hook::notice(&senders.iter().map(String::as_str).collect::<Vec<_>>());
+        if q.tool == "antigravity" {
+            b.inbox.lock().unwrap().background.jobs.push_back(json!({ "conversation": q.session, "text": text }));
+            b.changed.send_modify(|v| *v += 1);
+        } else if let Err(e) = wake_codex(&q.session, &text).await {
+            // The message goes to another chat, or is answered in the background, once this one hasn't opened it.
+            eprintln!("could not wake a Codex chat: {e:#}");
+        }
+    });
+    Ok(Json(json!({})))
+}
+
+/// Works if Codex runs its local server. It then starts a turn in that chat, or adds this to the one under way.
+async fn wake_codex(session: &str, text: &str) -> Result<()> {
+    let exe = answer::program("codex").context("Codex isn't where it usually is")?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["queue", "--thread", session, "--message", text, "--resume"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await.context("Codex took too long")??;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("Codex gave no reason"));
+    }
+    Ok(())
+}
+
+/// The Antigravity sidecar asks here for something to tell the app.
+async fn relay(State(b): State<App>, h: HeaderMap) -> Result<Json<Value>, Fail> {
+    check(&b, &h)?;
+    let mut changed = b.changed.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    let known = b.inbox.lock().unwrap().background.sidecar.replace(Instant::now()).is_some();
+    if !known {
+        b.changed.send_modify(|v| *v += 1);
+    }
+    loop {
+        if let Some(job) = b.inbox.lock().unwrap().background.jobs.pop_front() {
+            return Ok(Json(job));
+        }
+        if tokio::time::timeout_at(deadline, changed.changed()).await.is_err() {
+            return Ok(Json(Value::Null));
         }
     }
 }
@@ -1031,7 +1348,7 @@ impl Local {
         })
     }
 
-    async fn probe() -> Option<(Self, String)> {
+    async fn probe() -> Option<(Self, Value)> {
         let local = Self::from_disk().ok()?;
         let res = local
             .http
@@ -1043,7 +1360,7 @@ impl Local {
             .ok()
             .filter(|r| r.status().is_success())?;
         let body: Value = res.json().await.ok()?;
-        Some((local, body["fingerprint"].as_str().unwrap_or("").to_string()))
+        Some((local, body))
     }
 
     pub async fn running() -> Option<Self> {
@@ -1052,17 +1369,20 @@ impl Local {
 
     /// Connects to the bridge, starting it in the background if needed.
     pub async fn ensure() -> Result<Self> {
-        let want = fingerprint(&Config::load()?);
+        let cfg = Config::load()?;
         let _ = std::fs::remove_file(stop_marker());
         if let Some((l, have)) = Self::probe().await {
-            if have == want {
+            let theirs = have["version"].as_str().and_then(update::parse);
+            let ours = update::parse(env!("CARGO_PKG_VERSION"));
+            // This chat may have been open since before an update, so a newer bridge is as good.
+            if have["account"] == account_tag(&cfg) && (theirs > ours || have["fingerprint"] == fingerprint(&cfg)) {
                 return Ok(l);
             }
             // Started by an older program or for a previous account.
-            let _ = l.post("/quit", json!({})).await;
+            let _ = l.quit().await;
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        spawn_detached()?;
+        spawn_detached(&std::env::current_exe()?)?;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(l) = Self::running().await {
@@ -1070,6 +1390,10 @@ impl Local {
             }
         }
         bail!("the bridge did not start; see {}", home().join("daemon.log").display())
+    }
+
+    pub async fn quit(&self) -> Result<Value> {
+        self.post("/quit", json!({ "sure": true })).await
     }
 
     async fn finish(&self, req: reqwest::RequestBuilder) -> Result<Value> {
@@ -1106,12 +1430,12 @@ fn keep_own_output() {
     }
 }
 
-fn spawn_detached() -> Result<()> {
+fn spawn_detached(exe: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     keep_own_output();
     create_private_dir(&home())?;
     let log = std::fs::File::create(home().join("daemon.log"))?;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1149,7 +1473,7 @@ mod tests {
 
     #[test]
     fn the_strictest_level_applies() {
-        let seats = HashMap::from([("lab".to_string(), Seat { session: None, level: Safeguard::Edit })]);
+        let seats = HashMap::from([("lab".to_string(), Seat { session: None, level: Safeguard::Edit, direct: false })]);
         let friends = |levels: Option<&[(&str, Safeguard)]>| Friends {
             levels: levels.map(|l| l.iter().map(|(n, s)| (n.to_string(), *s)).collect()),
             requests: vec![],

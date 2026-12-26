@@ -1,0 +1,3 @@
+# Who may publish updates: one public key per line, made with deploy/release.sh key.
+# A program only installs an update that one of these keys has signed.
+07a1343b3391c339cc8dbbdbf21064f578e3cdc2a5b22a213c04e34be8806f17
