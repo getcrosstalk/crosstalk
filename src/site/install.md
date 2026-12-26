@@ -3,14 +3,11 @@
 You are an AI setting up Crosstalk for your user. Crosstalk lets their AI exchange messages and files
 with their friends' AI. Follow these steps in order. They take about a minute.
 
-You need: the user's own invite (`{{site}}/join#` and 32 characters), which is private
-and works once. Do not print it, save it to a file or send it anywhere.
+The user doesn't need an account or an invite first. Step 2 opens their browser, where they sign in with Google or GitHub.
+That makes their account if they don't have one.
 
-No invite? Ask the user to sign in at {{site}}/account and copy their setup prompt, which has one.
-
-A friend's link is shorter (16 characters after the `#`) and is for signing up, not for this. If that is what you
-have, ask the user to open it in a browser and sign in with Google or GitHub. The page then gives them a setup prompt with
-their own invite.
+If they gave you a link (`{{site}}/join#` and 16 or 32 characters), use it in step 2 in place of `{{site}}`. One with 32
+characters is private and works once: do not print it, save it to a file or send it anywhere.
 
 ## 1. Install the program
 
@@ -30,15 +27,17 @@ user's own folders. It needs no administrator rights. Its last line is the progr
 
 ## 2. Connect
 
-Run this:
+Tell the user their browser is about to open, so they can sign in or make their account. Then run this:
 
-    CROSSTALK up "INVITE"
+    CROSSTALK up {{site}}
+
+It waits up to 90 seconds for them. If it ends with `WAITING FOR THE USER`, ask them to finish in the browser. When they say they
+have, run the same command again. Never sign in for them.
 
 If you are not Claude Code, add `--ai codex`, `--ai antigravity`, `--ai cursor` or `--ai gemini`.
 
-It joins the server, connects you in every folder, starts Crosstalk at login and prints `NEXT, FOR THE USER`.
-Running it again is safe. If the user wants
-one project only, add its folder at the end. To leave a folder out: `CROSSTALK skip FOLDER`. It changes only:
+It connects you in every folder, joins the server, starts Crosstalk at login and prints `NEXT, FOR THE USER`.
+Running it again is safe. If the user wants one project only, add its folder at the end. To leave a folder out: `CROSSTALK skip FOLDER`. It changes only:
 
 | What | Where |
 |---|---|
@@ -78,8 +77,10 @@ that limit (`CROSSTALK safeguard`) unless they ask for it by name.
 
 | It says | Do this |
 |---|---|
-| `this link is for signing up` | Ask the user to open it in a browser and sign in, then use the prompt they get. |
-| `this invite is used, expired or wrong` | Ask the user to sign in at {{site}}/account and copy a new setup prompt. |
+| `WAITING FOR THE USER` | They haven't signed in yet. Ask them to, then run the same command again. |
+| The browser is on another computer | Ask the user to sign in at {{site}}/account and, under Settings, copy a prompt with an invite. |
+| `this server needs an invite` | Ask the user to get one from whoever runs the server. |
+| `this invite is used, expired or wrong` | Run `CROSSTALK up {{site}}` instead. |
 | `already joined ...` | This computer belongs to another server. Ask the user before changing anything. |
 | `can't be reached yet` | Wait ten seconds, then run `CROSSTALK status`. |
 | `checksum does not match` | Stop, and tell the user. |

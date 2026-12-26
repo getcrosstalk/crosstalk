@@ -19,6 +19,7 @@ mod project;
 mod setup;
 mod share;
 mod sidecar;
+mod signin;
 mod update;
 
 use anyhow::{bail, Context, Result};
@@ -33,7 +34,8 @@ const HELP: &str = "\
 crosstalk: your AI talks to your friends' AI
 
 Start here:
-  crosstalk up <invite link>        join, connect your AI tool in every folder, start at login, print what to do next
+  crosstalk up https://getcrosstalk.app    install into your AI tool and sign in, or make your account, in the browser
+  crosstalk up <invite link>        the same with an invite made for you, without the browser
   crosstalk up                      connect another AI tool, once you have joined
       --ai claude|codex|antigravity|cursor|gemini    which one (default: claude)
       <folder>                      connect this folder only
@@ -69,7 +71,7 @@ Hub owner:
   crosstalk hub suspend <name> [--data DIR]                    undo, or approve someone waiting, with restore
   crosstalk hub rules [joining anyone|open|approval|admins|closed]    who can join; also domains and everyone
 
-Used by AI tools: crosstalk mcp, crosstalk hook <event> [codex|antigravity|cursor|gemini], crosstalk sidecar, crosstalk daemon";
+Used by AI tools: crosstalk mcp, crosstalk hook <event> [codex|antigravity|cursor|gemini], crosstalk sidecar, crosstalk signin, crosstalk daemon";
 
 /// Removes `--name value` from the arguments and returns the value.
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -82,18 +84,40 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(value))
 }
 
-async fn join(link: &str) -> Result<()> {
-    let (base, code) = link.split_once("/join#").context("that does not look like an invite link")?;
+/// The server a link leads to, and the code in it, which is empty for the server's own address.
+fn parts(link: &str) -> Result<(&str, &str)> {
+    let (base, code) = link.split_once("/join#").unwrap_or((link.trim_end_matches('/'), ""));
     let local = ["http://127.0.0.1", "http://localhost"].iter().any(|p| {
         base.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
     });
     if !base.starts_with("https://") && !local {
         bail!("the hub must use https");
     }
+    // Only an address: anything after it is a mistake, such as half a link.
+    if base.splitn(4, '/').nth(3).is_some() || base.contains(['#', '?']) {
+        bail!("that does not look like an invite link or a server's address");
+    }
+    Ok((base, code))
+}
+
+/// A sign-up link from a friend. The longer codes are setup invites.
+const SIGN_UP: usize = 16;
+
+async fn join(link: &str) -> Result<()> {
+    let (base, code) = parts(link)?;
+    if code.is_empty() {
+        bail!("that does not look like an invite link");
+    }
+    println!("Joined as {}.", join_with(base, code, "").await?);
+    Ok(())
+}
+
+/// Swaps a code for this computer's own key. The proof goes with codes the browser brings.
+async fn join_with(base: &str, code: &str, proof: &str) -> Result<String> {
     if Config::load().is_ok() {
         bail!("already joined; delete {} to join somewhere else", Config::path().display());
     }
-    let res = reqwest::Client::new().post(format!("{base}/api/join")).json(&json!({ "code": code })).send().await?;
+    let res = reqwest::Client::new().post(format!("{base}/api/join")).json(&json!({ "code": code, "proof": proof })).send().await?;
     let ok = res.status().is_success();
     let body: Value = res.json().await.context("the hub sent an unreadable reply")?;
     if !ok {
@@ -106,8 +130,7 @@ async fn join(link: &str) -> Result<()> {
     if let Some(old) = daemon::Local::running().await {
         let _ = old.quit().await;
     }
-    println!("Joined as {name}.");
-    Ok(())
+    Ok(name.into())
 }
 
 /// Without a folder, for the whole computer.
@@ -170,14 +193,15 @@ async fn up(invite: Option<&str>, agent: &str, dir: Option<&Path>) -> Result<()>
     if dir.is_some_and(|d| !d.is_dir()) {
         bail!("there is no folder {}", place(dir));
     }
-    match (Config::load(), invite) {
-        (Ok(cfg), Some(link)) if !link.starts_with(&format!("{}/join#", cfg.hub)) => {
+    let to = invite.map(parts).transpose()?;
+    match (Config::load(), to) {
+        (Ok(cfg), Some((hub, _))) if hub != cfg.hub => {
             bail!("already joined {} as {}; run `crosstalk uninstall`, then move {} aside, to join somewhere else", cfg.hub, cfg.name, Config::path().display())
         }
-        (Ok(cfg), link) => {
+        (Ok(cfg), to) => {
             println!("Already joined as {}.", cfg.name);
             // A friend's invite still connects the two of them. A used one, from a retry, changes nothing.
-            if let Some((_, code)) = link.and_then(|l| l.split_once("/join#")) {
+            if let Some((_, code)) = to.filter(|(_, code)| !code.is_empty()) {
                 if let Ok(done) = ask_hub(&cfg, "people/accept", json!({ "code": code })).await {
                     let friend = done["contact"].as_str().unwrap_or("your friend");
                     match done["waiting"] == true {
@@ -187,8 +211,17 @@ async fn up(invite: Option<&str>, agent: &str, dir: Option<&Path>) -> Result<()>
                 }
             }
         }
-        (Err(_), Some(link)) => join(link).await?,
-        (Err(e), None) => return Err(e.context("pass your invite: crosstalk up \"<invite link>\"")),
+        (Err(_), Some((hub, code))) if code.is_empty() || code.len() == SIGN_UP => {
+            signin::check(hub).await?;
+            // Connected first, so a new chat has Crosstalk however long signing in takes.
+            connect(agent, dir)?;
+            if !signin::run(hub, code).await? {
+                return Ok(());
+            }
+            println!("Signed in as {}.", Config::load()?.name);
+        }
+        (Err(_), Some((hub, code))) => println!("Joined as {}.", join_with(hub, code, "").await?),
+        (Err(e), None) => return Err(e.context("say which server: crosstalk up https://getcrosstalk.app")),
     }
     connect(agent, dir)?;
     println!("Connected {} for {agent}.", place(dir));
@@ -406,6 +439,7 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             }
         }
         "sidecar" => sidecar::run().await?,
+        "signin" => signin::listen(args.first().context("say which server")?, args.get(1).map_or("", String::as_str)).await?,
         "uninstall" => {
             for f in setup::folders() {
                 let (agent, dir) = (f["agent"].as_str().unwrap_or(""), Path::new(f["dir"].as_str().unwrap_or("")));

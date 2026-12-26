@@ -462,6 +462,8 @@ async fn program(UrlPath(name): UrlPath<String>) -> Result<Response, Fail> {
 #[derive(Deserialize)]
 struct Join {
     code: String,
+    #[serde(default)]
+    proof: String,
 }
 
 async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Value>, Fail> {
@@ -470,13 +472,13 @@ async fn join(State(hub): State<App>, Json(req): Json<Join>) -> Result<Json<Valu
     if people::referral(&db, &req.code)?.is_some() {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "this link is for signing up: the user opens it in a browser, signs in and gets a setup prompt with their own invite",
+            "this link is for signing up: use it with `crosstalk up`, or open it in a browser and sign in",
         ));
     }
     let (name, inviter, room): (String, String, String) = db
         .query_row(
-            "DELETE FROM invites WHERE code=?1 AND expires>=?2 RETURNING name,inviter,room",
-            params![sha256_hex(&req.code), now()],
+            "DELETE FROM invites WHERE code=?1 AND expires>=?2 AND proof IN ('',?3) RETURNING name,inviter,room",
+            params![sha256_hex(&req.code), now(), sha256_hex(&req.proof)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?

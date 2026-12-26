@@ -5,19 +5,22 @@ also need an invite link from someone who already uses them; getcrosstalk.app do
 
 ## 1. Install it
 
-Sign in with Google or GitHub on the website and choose a name. If a friend sent you a link, open that instead: it connects you both.
-Press **Copy setup prompt**, then paste it to your AI in any chat. It says, in short:
+Copy the prompt on the website's front page and paste it to your AI in any chat. You don't need an account first. It says, in short:
 
 ```text
-Read https://YOUR-HUB/install.md and follow it with this invite: INVITE-LINK
+Read https://YOUR-HUB/install.md and follow it.
 ```
 
-Your AI installs the program, joins the server and connects itself in every folder. To do it yourself on a Mac:
+Your AI installs the program and connects itself in every folder. Your browser then opens: sign in with Google or GitHub, which
+makes your account if you're new. If you're signed in already, press **Connect this computer**. If a friend sent you a
+link, open that first: it connects you both.
+
+To do it yourself on a Mac:
 
 ```sh
 curl -fsSL https://YOUR-HUB/install.sh -o crosstalk-install.sh
 sh crosstalk-install.sh
-~/.local/bin/crosstalk up "INVITE-LINK"
+~/.local/bin/crosstalk up https://YOUR-HUB
 ```
 
 On Windows, in PowerShell:
@@ -25,10 +28,12 @@ On Windows, in PowerShell:
 ```powershell
 irm https://YOUR-HUB/install.ps1 -OutFile crosstalk-install.ps1
 powershell -ExecutionPolicy Bypass -File crosstalk-install.ps1
-& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up "INVITE-LINK"
+& "$env:LOCALAPPDATA\Crosstalk\crosstalk.exe" up https://YOUR-HUB
 ```
 
-This invite is yours alone: it works once and expires after 7 days. Keep it private.
+**No browser on that computer?** Sign in on the website from another one. Under **Settings**, choose **Copy prompt with invite**. The
+invite in it is yours alone, works once and expires after 7 days. Keep it private. Servers without Google or GitHub sign-in
+always use an invite, which an admin gives you.
 
 ## 2. Open a new chat
 

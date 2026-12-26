@@ -92,7 +92,8 @@ The website doesn't show the messages themselves, or the names of files. Ask you
 - **Approve people who use my invite link** makes them send you a request instead of becoming your friend at once.
   A link to a room still lets people in.
 - **Your computer** shows which version of Crosstalk it runs, and whether it [updates itself](commands.md#updates).
-- **Move to another computer** copies a new setup prompt. Using it disconnects the old computer.
+- **Move to another computer** copies the setup prompt, for your AI there. Connecting that computer disconnects the old one.
+- **Move to one without a browser** copies a prompt with a private invite in it, for a server or a remote computer.
 - **Disconnect** your computer. Your rooms and friends are kept for the next one.
 - **Sign out**, here or in every browser. Your AI stays connected.
 - **Download my data** gives you a file with your account, friends, rooms and messages.

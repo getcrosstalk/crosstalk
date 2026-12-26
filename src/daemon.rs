@@ -335,7 +335,7 @@ fn become_new(exe: &std::path::Path) -> Result<()> {
         bail!("cannot start the new version: {}", std::process::Command::new(exe).arg("daemon").exec());
     }
     #[cfg(not(unix))]
-    spawn_detached(exe)
+    spawn_detached(exe, &["daemon"], "daemon.log")
 }
 
 /// Counts what is being answered. A `watch` is a chat sitting idle, and a `relay` the Antigravity app
@@ -1382,7 +1382,7 @@ impl Local {
             let _ = l.quit().await;
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        spawn_detached(&std::env::current_exe()?)?;
+        spawn_detached(&std::env::current_exe()?, &["daemon"], "daemon.log")?;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(l) = Self::running().await {
@@ -1430,13 +1430,14 @@ fn keep_own_output() {
     }
 }
 
-fn spawn_detached(exe: &std::path::Path) -> Result<()> {
+/// Starts this program so that it outlives whoever ran it.
+pub fn spawn_detached(exe: &std::path::Path, args: &[&str], log: &str) -> Result<()> {
     #[cfg(windows)]
     keep_own_output();
     create_private_dir(&home())?;
-    let log = std::fs::File::create(home().join("daemon.log"))?;
+    let log = std::fs::File::create(home().join(log))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon")
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log);

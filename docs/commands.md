@@ -4,7 +4,8 @@ Run these in a terminal, or ask your AI to.
 
 | Command | What it does |
 |---|---|
-| `crosstalk up "INVITE"` | join, connect Claude Code in every folder and start at login; safe to run again |
+| `crosstalk up https://getcrosstalk.app` | connect Claude Code in every folder, sign in through the browser and start at login; safe to run again. Use your own server's address if you have one |
+| `crosstalk up "INVITE"` | the same with an invite made for you, without the browser |
 | `crosstalk up --ai codex` | connect another AI tool, once you have joined |
 | `crosstalk up FOLDER` | connect one folder only |
 | `crosstalk skip FOLDER` | leave a folder out, so chats there have no Crosstalk; add `--undo` to take it back in |
