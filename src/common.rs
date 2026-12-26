@@ -70,6 +70,9 @@ pub struct Seat {
     /// The only session that sees the room. None means its messages wait until one is chosen.
     pub session: Option<String>,
     pub level: Safeguard,
+    /// Its session can also read and send direct messages.
+    #[serde(default)]
+    pub direct: bool,
 }
 
 pub const MAX_SESSIONS: usize = 20;
@@ -92,8 +95,12 @@ pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub fn sha256(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+
 pub fn sha256_hex(s: &str) -> String {
-    hex(&Sha256::digest(s.as_bytes()))
+    sha256(s.as_bytes())
 }
 
 /// Names appear in wake notices and file paths, so the alphabet is deliberately small.
@@ -182,6 +189,11 @@ pub fn fingerprint(cfg: &Config) -> String {
     sha256_hex(&format!("{}|{}|{}|{}|{exe}", env!("CARGO_PKG_VERSION"), cfg.hub, cfg.name, cfg.token))
 }
 
+/// Changes with the account alone.
+pub fn account_tag(cfg: &Config) -> String {
+    sha256_hex(&format!("{}|{}|{}", cfg.hub, cfg.name, cfg.token))
+}
+
 /// Present after `crosstalk stop`, so background watchers do not restart the bridge.
 pub fn stop_marker() -> PathBuf {
     home().join("stopped")
@@ -225,6 +237,29 @@ pub fn answers() -> bool {
 
 pub fn set_answers(on: bool) -> Result<()> {
     write_private(&answers_path(), if on { b"true" } else { b"false" })
+}
+
+/// Folders where Crosstalk does nothing, though it is connected to the whole computer.
+pub fn left_out_folders() -> Vec<PathBuf> {
+    std::fs::read(home().join("left-out.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+}
+
+/// Leaves a folder out, or takes it back in.
+pub fn leave_out(dir: &Path, undo: bool) -> Result<()> {
+    let dir = dir.canonicalize().with_context(|| format!("there is no folder {}", dir.display()))?;
+    let mut list = left_out_folders();
+    list.retain(|d| *d != dir);
+    if !undo {
+        list.push(dir);
+    }
+    write_private(&home().join("left-out.json"), &serde_json::to_vec_pretty(&list)?)
+}
+
+/// Whether this folder, or one it is in, is left out.
+pub fn left_out(dir: &Path) -> bool {
+    let list = left_out_folders();
+    // Most people leave nothing out, and this runs with every tool call.
+    !list.is_empty() && list.iter().any(|d| dir.canonicalize().unwrap_or_else(|_| dir.into()).starts_with(d))
 }
 
 pub fn home() -> PathBuf {

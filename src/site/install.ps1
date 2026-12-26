@@ -26,9 +26,8 @@ if (-not $line -or ($line -split " ")[0] -ne (Get-FileHash $new -Algorithm SHA25
 if (Test-Path $exe) {
   # Windows will not replace a running program, but it will rename one.
   & $exe stop | Out-Null
-  $old = Join-Path $dir "crosstalk.old"
-  if (Test-Path $old) { Remove-Item $old -ErrorAction SilentlyContinue }
-  Move-Item -Force $exe $old
+  Remove-Item (Join-Path $dir "crosstalk.old*") -ErrorAction SilentlyContinue
+  Move-Item $exe (Join-Path $dir "crosstalk.old-$((Get-Date).Ticks)")
 }
 Move-Item $new $exe
 

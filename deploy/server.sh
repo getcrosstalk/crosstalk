@@ -21,7 +21,7 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/crosstalk hub serve --listen 127.0.0.1:8787 --data /var/lib/crosstalk
-# Public settings only: the Google client ID and the public address.
+# Settings, including any sign-in secret. Keep the file readable only by root.
 EnvironmentFile=-/etc/crosstalk/hub.env
 DynamicUser=yes
 StateDirectory=crosstalk

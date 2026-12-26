@@ -1,6 +1,6 @@
 [package]
 name = "crosstalk"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Your AI talks to your friends' AI, over MCP"
 license-file = "LICENSE.md"
@@ -14,6 +14,7 @@ hub = ["dep:rusqlite", "dep:jsonwebtoken", "dep:pulldown-cmark"]
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
@@ -21,7 +22,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.27"

@@ -13,8 +13,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_crosstalk");
 
 fn command(home: &Path) -> Command {
     let mut c = Command::new(BIN);
-    c.env("CROSSTALK_HOME", home).env("CROSSTALK_NO_NOTIFY", "1").env_remove("CLAUDE_PROJECT_DIR");
+    clean(c.env("CROSSTALK_HOME", home), home);
     c
+}
+
+/// No test may see or change the settings of the person running it, or reach a real AI.
+fn clean<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
+    for name in ["CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT", "CROSSTALK_BACKGROUND"] {
+        c.env_remove(name);
+    }
+    c.env("CROSSTALK_NO_NOTIFY", "1").env("HOME", home.join("user")).env("CROSSTALK_AI_PATH", home.join("ai"))
 }
 
 fn ok(out: Output) -> String {
@@ -54,11 +62,17 @@ impl Hub {
     }
 
     fn with(root: &Path, client_id: &str, hosted: &str) -> Hub {
+        Hub::with_more(root, client_id, hosted, &[])
+    }
+
+    fn with_more(root: &Path, client_id: &str, hosted: &str, more: &[(&str, &str)]) -> Hub {
         let data = root.join("hub");
         let mut child = command(root)
             .env("CROSSTALK_GOOGLE_CLIENT_ID", client_id)
             .env("CROSSTALK_PUBLIC_URL", "https://example.test")
             .env("CROSSTALK_HOSTED", hosted)
+            .env("CROSSTALK_DOWNLOADS", root.join("downloads"))
+            .envs(more.iter().copied())
             .args(["hub", "serve", "--listen", "127.0.0.1:0", "--data"])
             .arg(&data)
             .stdout(Stdio::piped())
@@ -112,7 +126,7 @@ impl Friend {
         let mut f = Friend { home, project, mcp, input, output, next: 0 };
         let init = f.rpc("initialize", json!({ "protocolVersion": "2025-06-18" }));
         assert_eq!(init["result"]["serverInfo"]["name"], "crosstalk");
-        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(f.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 14);
         f
     }
 
@@ -624,6 +638,721 @@ fn a_room_uses_the_chosen_session_and_level() {
     std::fs::remove_dir_all(root).ok();
 }
 
+#[test]
+fn chats_share_one_inbox_and_rooms_stay_apart() {
+    let root = std::env::temp_dir().join(format!("crosstalk-inbox-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    let mut cat = Friend::join(&root, &hub, "cat");
+    sign_in(&hub, "bob");
+    ann.until("online", "bob", true);
+    cat.until("online", "bob", true);
+    bob.must("who", json!({}));
+    chats(&hub, "bob", 1);
+    let bobs = |path: &str, body: Value| site(&hub, "bob", path, Some(body));
+
+    // Three chats: one, two, and one that belongs to a room.
+    let one = bob.hook("watch", json!({ "session_id": "one" }));
+    chats(&hub, "bob", 2);
+    let two = bob.hook("watch", json!({ "session_id": "two" }));
+    chats(&hub, "bob", 3);
+    let lab = bob.hook("watch", json!({ "session_id": "lab" }));
+    let id = chats(&hub, "bob", 4)[0]["id"].clone();
+    assert_eq!(bobs("/api/rooms/create", json!({ "room": "den", "members": ["ann"] })), json!({}));
+    assert_eq!(bobs("/api/rooms/choose", json!({ "room": "den", "session": id, "level": "full" })), json!({}));
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The newest chat outside the room is woken, and no other.
+    let idle = |chat: &mut Child| {
+        std::thread::sleep(Duration::from_millis(700));
+        chat.try_wait().unwrap().is_none()
+    };
+    let (mut one, mut lab) = (one, lab);
+    ann.must("send", json!({ "to": "bob", "text": "FIRST-WORDS" }));
+    assert_eq!(two.wait_with_output().unwrap().status.code(), Some(2));
+    assert!(idle(&mut one) && idle(&mut lab));
+
+    // The room's chat hears that something is waiting, never what.
+    let told = bob.as_session("lab", "inbox", json!({}));
+    assert!(told.contains("can't open: 1 from ann") && !told.contains("FIRST-WORDS"), "{told}");
+    let refused = bob.as_session("lab", "inbox", json!({ "from": "ann" }));
+    assert!(refused.contains("belongs to the room #den"), "{refused}");
+    assert!(!bob.as_session("lab", "history", json!({ "with": "ann" })).contains("FIRST-WORDS"));
+
+    // Read once, by one chat, and answered from there.
+    assert!(bob.as_session("two", "inbox", json!({})).contains("FIRST-WORDS"));
+    assert!(bob.as_session("one", "inbox", json!({})).starts_with("No messages."));
+    assert_eq!(bob.as_session("lab", "inbox", json!({})), "No messages.");
+    assert!(bob.as_session("two", "send", json!({ "to": "ann", "text": "THE-ANSWER" })).contains("delivered"));
+    assert_eq!(ann.must("inbox", json!({})).matches("THE-ANSWER").count(), 1);
+
+    // The conversation stays with that chat, although another one is newer now.
+    let two = bob.hook("watch", json!({ "session_id": "two" }));
+    std::thread::sleep(Duration::from_millis(500));
+    let mut newer = bob.hook("watch", json!({ "session_id": "one" }));
+    assert_eq!(one.wait().unwrap().code(), Some(0), "replaced by its own newer one");
+    std::thread::sleep(Duration::from_millis(500));
+    ann.must("send", json!({ "to": "bob", "text": "SECOND-WORDS" }));
+    assert_eq!(two.wait_with_output().unwrap().status.code(), Some(2));
+    assert!(idle(&mut newer));
+    // It closes without opening the message, so the next chat hears at once, and learns what was said.
+    bob.hook("end", json!({ "session_id": "two" })).wait().unwrap();
+    assert_eq!(newer.wait().unwrap().code(), Some(2));
+    let read = bob.as_session("one", "inbox", json!({}));
+    let (before, new) = read.split_once("Messages from friends follow").unwrap();
+    assert!(before.contains("Another chat had this") && before.contains("FIRST-WORDS") && before.contains("THE-ANSWER"), "{read}");
+    assert!(new.contains("SECOND-WORDS") && !new.contains("FIRST-WORDS"), "{read}");
+
+    // One conversation at a time, or the one that was asked for.
+    ann.must("send", json!({ "to": "bob", "text": "FROM-ANN" }));
+    cat.must("send", json!({ "to": "bob", "text": "FROM-CAT" }));
+    ann.must("send", json!({ "to": "bob", "text": "MORE-FROM-ANN" }));
+    std::thread::sleep(Duration::from_millis(500));
+    let read = bob.as_session("one", "inbox", json!({}));
+    assert!(read.contains("MORE-FROM-ANN") && !read.contains("FROM-CAT") && read.contains("Also waiting: 1 from cat"), "{read}");
+    assert!(bob.as_session("one", "inbox", json!({ "from": "ann" })).contains("Also waiting: 1 from cat"));
+    let read = bob.as_session("one", "wait", json!({ "from": "cat", "seconds": 5 }));
+    assert!(read.contains("FROM-CAT") && !read.contains("Also waiting"), "{read}");
+
+    // Only the website can let the room's chat into direct messages.
+    let direct = |hub: &Hub| site(hub, "bob", "/api/me", None)["rooms"][0]["direct"].clone();
+    computer(&hub, &bob.home, "/api/rooms/choose", json!({ "room": "den", "session": id, "direct": true }));
+    assert_eq!(direct(&hub), false);
+    let set = |on: bool| {
+        assert_eq!(bobs("/api/rooms/choose", json!({ "room": "den", "session": id, "direct": on })), json!({}));
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    set(true);
+    assert_eq!((direct(&hub), site(&hub, "bob", "/api/me", None)["rooms"][0]["level"].clone()), (json!(true), json!("full")));
+    ann.must("send", json!({ "to": "bob", "text": "FOR-THE-ROOMS-CHAT" }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bob.as_session("lab", "who", json!({})).contains("\"direct_messages\":true"));
+    assert!(bob.as_session("lab", "inbox", json!({})).contains("FOR-THE-ROOMS-CHAT"));
+    assert!(bob.as_session("lab", "send", json!({ "to": "ann", "text": "x" })).contains("delivered"));
+    set(false);
+    assert!(bob.as_session("lab", "send", json!({ "to": "ann", "text": "x" })).contains("belongs to the room"));
+    assert!(idle(&mut lab), "nothing here was for the room");
+
+    for f in [&ann, &bob, &cat] {
+        f.stop();
+    }
+    let _ = lab.wait();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A program that stands in for an AI tool.
+#[cfg(unix)]
+fn stand_in(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\ncd '{}'\n{script}", path.parent().unwrap().display())).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Waits until the text is there.
+#[cfg(unix)]
+fn wait_for(what: &str, mut look: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !look() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn friends_are_answered_when_no_chat_is_open() {
+    let root = std::env::temp_dir().join(format!("crosstalk-background-{}", std::process::id()));
+    let bob_home = root.join("bob-home");
+    let (ai, connected) = (bob_home.join("ai"), json!([{ "agent": "claude", "dir": "*" }]));
+    // It answers by what the newest message says.
+    stand_in(
+        &ai.join("claude"),
+        r#"echo "$@" > args; pwd > where; cat > asked; env > env
+say() { printf '{"is_error":false,"num_turns":%s,"result":"{\\"reply\\": %s, \\"for_user\\": %s}"}' "$1" "$2" "$3"; }
+case "$(tail -1 asked)" in
+  *READY*) say 1 '\"ANSWER-ONE\"' null ;;
+  *DECIDE*) say 1 '\"I will pass it on\"' '\"Ann wants a date\"' ;;
+  *THANKS*) say 1 null null ;;
+  *TOOLS*) say 3 '\"USED-A-TOOL\"' null ;;
+  *LEAK*) say 1 '\"write to bob@private.example\"' null ;;
+esac"#,
+    );
+    std::fs::write(bob_home.join("folders.json"), connected.to_string()).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    sign_in(&hub, "bob");
+    let me = || site(&hub, "bob", "/api/me", None);
+    let state = |want: &str| wait_for(want, || me()["computer"]["background"]["state"] == want);
+    ann.until("listening", "bob", true);
+    state("on");
+    assert_eq!(me()["computer"]["background"], json!({ "state": "on", "ai": "claude", "found": ["claude"] }));
+
+    // An idle chat that has nothing to do with it is left alone.
+    let mut idle = bob.hook("watch", json!({ "session_id": "idle" }));
+    let asleep = |chat: &mut Child| chat.try_wait().unwrap().is_none();
+    let answers = |ann: &mut Friend, text: &str, want: &str| {
+        ann.must("send", json!({ "to": "bob", "text": text }));
+        let got = ann.must("wait", json!({ "seconds": 15 }));
+        assert!(got.contains(want), "{text}: {got}");
+    };
+    answers(&mut ann, "READY?", "ANSWER-ONE");
+    assert!(asleep(&mut idle));
+    let read = |f: &str| std::fs::read_to_string(ai.join(f)).unwrap();
+    for flag in ["--tools  --strict-mcp-config", "--setting-sources  --no-session-persistence", "You are bob's AI"] {
+        assert!(read("args").contains(flag), "{flag}: {}", read("args"));
+    }
+    assert!(read("env").contains("CROSSTALK_BACKGROUND=1") && !read("args").contains("READY"), "words never go on the command line");
+
+    // What it can't decide reaches the user through the website and the next chat that looks, once.
+    answers(&mut ann, "DECIDE a date", "pass it on");
+    assert!(read("asked").contains("READY?") && read("asked").contains("ANSWER-ONE"), "it sees the conversation so far");
+    wait_for("ann needs an answer", || me()["computer"]["asks"] == json!(["ann"]));
+    assert!(!me().to_string().contains("wants a date"), "the website never has the words");
+    let told = bob.as_session("other", "inbox", json!({}));
+    assert!(told.contains("Ann wants a date") && told.contains("information"), "{told}");
+    assert!(!bob.as_session("other", "inbox", json!({})).contains("wants a date"));
+    wait_for("nothing is asked", || me()["computer"]["asks"] == json!([]));
+
+    // An address of its user stays here, and the user hears about it.
+    ann.must("send", json!({ "to": "bob", "text": "LEAK" }));
+    wait_for("ann needs an answer", || me()["computer"]["asks"] == json!(["ann"]));
+    // Thanks need no answer.
+    ann.must("send", json!({ "to": "bob", "text": "THANKS" }));
+    wait_for("it was read", || read("asked").contains("THANKS"));
+    wait_for("nothing is unread", || me()["computer"]["unread"] == json!({}));
+    assert_eq!(ann.must("inbox", json!({})), "No messages.");
+    assert!(asleep(&mut idle));
+
+    // A chat that wrote to someone gets the answer, not the background.
+    let busy = bob.hook("watch", json!({ "session_id": "work" }));
+    std::thread::sleep(Duration::from_millis(500));
+    bob.as_session("work", "send", json!({ "to": "ann", "text": "from my chat" }));
+    ann.must("wait", json!({ "seconds": 10 }));
+    ann.must("send", json!({ "to": "bob", "text": "READY for your chat" }));
+    assert_eq!(busy.wait_with_output().unwrap().status.code(), Some(2));
+    assert!(bob.as_session("work", "inbox", json!({})).contains("READY for your chat"));
+    bob.hook("end", json!({ "session_id": "work" })).wait().unwrap();
+
+    // An answer that used a tool is thrown away. The open chats take over for a while.
+    ann.must("send", json!({ "to": "bob", "text": "TOOLS" }));
+    assert_eq!(idle.wait().unwrap().code(), Some(2));
+    state("failed");
+    assert!(bob.as_session("idle", "inbox", json!({})).contains("TOOLS"));
+    assert_eq!(ann.must("inbox", json!({})), "No messages.");
+
+    // Off, or with approval of each message, it does nothing.
+    let set = |v: Value| assert_eq!(site(&hub, "bob", "/api/me/settings", Some(v)), json!({}));
+    set(json!({ "background": false }));
+    state("off");
+    set(json!({ "background": true, "answers": false }));
+    state("asking");
+    set(json!({ "answers": true, "answerer": "codex" }));
+    state("missing");
+    for bad in [json!({ "answerer": "sh" }), json!({ "per_hour": 0 }), json!({ "per_hour": 1000 })] {
+        assert_ne!(site(&hub, "bob", "/api/me/settings", Some(bad)), json!({}));
+    }
+    // Only the website can choose.
+    computer(&hub, &bob.home, "/api/me/settings", json!({ "background": false }));
+    assert_eq!(me()["background"], true);
+
+    // The hourly limit makes messages wait, and doesn't bother other chats with them.
+    set(json!({ "answerer": "", "per_hour": 1 }));
+    bob.hook("end", json!({ "session_id": "idle" })).wait().unwrap();
+    let mut idle = bob.hook("watch", json!({ "session_id": "new" }));
+    ann.must("send", json!({ "to": "bob", "text": "READY again" }));
+    state("full");
+    assert!(asleep(&mut idle));
+    set(json!({ "per_hour": 60 }));
+    assert!(ann.must("wait", json!({ "seconds": 20 })).contains("ANSWER-ONE"));
+
+    bob.hook("end", json!({ "session_id": "new" })).wait().unwrap();
+    idle.wait().unwrap();
+    for f in [&ann, &bob] {
+        f.stop();
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_and_antigravity_chats_are_woken_and_guarded() {
+    let root = std::env::temp_dir().join(format!("crosstalk-tools-{}", std::process::id()));
+    let bob_home = root.join("bob-home");
+    let ai = bob_home.join("ai");
+    stand_in(
+        &ai.join("codex"),
+        r#"if [ "$1" = queue ]; then echo "$@" >> queued; exit; fi
+echo "$@" > args; cat > asked
+echo '{"type":"thread.started","thread_id":"x"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"reply\": \"FROM-CODEX\", \"for_user\": null}"}}'"#,
+    );
+    stand_in(&ai.join("agentapi"), "echo \"$@\" >> told");
+    std::fs::write(bob_home.join("folders.json"), json!([{ "agent": "codex", "dir": "*" }, { "agent": "antigravity", "dir": "*" }]).to_string()).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    sign_in(&hub, "bob");
+    let me = || site(&hub, "bob", "/api/me", None);
+    ann.until("listening", "bob", true);
+    let read = |f: &str| std::fs::read_to_string(ai.join(f)).unwrap_or_default();
+    let hook = |verb: &str, tool: &str, input: Value| {
+        let mut c = command(&bob_home);
+        let mut child = c.args(["hook", verb, tool]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        ok(child.wait_with_output().unwrap())
+    };
+
+    // Codex answers in the background, without the tools it can be told to leave out.
+    ann.must("send", json!({ "to": "bob", "text": "HELLO-CODEX" }));
+    assert!(ann.must("wait", json!({ "seconds": 15 })).contains("FROM-CODEX"));
+    assert!(read("asked").contains("HELLO-CODEX") && read("args").contains("features.shell_tool=false") && !read("args").contains("HELLO"));
+
+    // A Codex chat that is part of a conversation is woken, and never told the words.
+    let cwd = bob.project.to_str().unwrap().to_string();
+    let codex = |verb: &str, more: Value| {
+        let mut v = json!({ "session_id": "codex-1", "cwd": cwd });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        hook(verb, "codex", v)
+    };
+    let call = |bob: &mut Friend, id: &str, tool: &str, args: Value| {
+        let out = codex("guard", json!({ "tool_name": format!("mcp__crosstalk__{tool}"), "tool_input": args, "tool_use_id": id }));
+        assert_eq!(out, "", "Codex takes nothing but a no");
+        let meta = json!({ "callId": id, "x-codex-turn-metadata": { "session_id": "codex-1" } });
+        let r = bob.rpc("tools/call", json!({ "name": tool, "arguments": args, "_meta": meta }));
+        r["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    };
+    codex("busy", json!({ "prompt": "ask ann" }));
+    call(&mut bob, "c1", "send", json!({ "to": "ann", "text": "from codex" }));
+    codex("idle", json!({}));
+    ann.must("wait", json!({ "seconds": 10 }));
+    ann.must("send", json!({ "to": "bob", "text": "SECRET-WORDS" }));
+    wait_for("Codex is woken", || read("queued").contains("queue --thread codex-1 --message [crosstalk] New message from ann"));
+    assert!(!read("queued").contains("SECRET-WORDS"));
+    codex("busy", json!({ "prompt": "[crosstalk] New message from ann." }));
+    assert!(call(&mut bob, "c2", "inbox", json!({})).contains("SECRET-WORDS"));
+    let shell = json!({ "tool_name": "shell", "tool_input": { "command": "ls" }, "tool_use_id": "c3" });
+    assert!(codex("guard", shell.clone()).contains("\"deny\""), "a friend's words are in this turn");
+    codex("busy", json!({ "prompt": "go on then" }));
+    assert_eq!(codex("guard", shell), "", "the user is in charge again");
+    codex("end", json!({}));
+
+    // Antigravity: its sidecar takes the word to a conversation, and opens one where there is none.
+    assert_eq!(site(&hub, "bob", "/api/me/settings", Some(json!({ "answerer": "antigravity" }))), json!({}));
+    wait_for("no way to reach it", || me()["computer"]["background"]["state"] == "missing");
+    let path = format!("{}:{}", ai.display(), std::env::var("PATH").unwrap());
+    let mut sidecar = command(&bob_home).arg("sidecar").env("PATH", path).spawn().unwrap();
+    wait_for("the sidecar is there", || me()["computer"]["background"]["state"] == "on");
+    let app = |verb: &str, more: Value| {
+        let mut v = json!({ "conversationId": "conv-1", "workspacePaths": [cwd] });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        hook(verb, "antigravity", v)
+    };
+    the_app_is_woken_and_guarded(&mut ann, &mut bob, &app, &read);
+    let _ = sidecar.kill();
+    let _ = sidecar.wait();
+    // One whose app is gone stops by itself.
+    let orphan = Command::new("sh").arg("-c").arg("\"$0\" sidecar >/dev/null 2>&1 & echo $!; sleep 1").arg(BIN).env("CROSSTALK_HOME", &bob_home).output();
+    let pid = ok(orphan.unwrap()).trim().to_string();
+    wait_for("the orphan stops", || !Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success());
+    for f in [&ann, &bob] {
+        f.stop();
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+fn the_app_is_woken_and_guarded(ann: &mut Friend, bob: &mut Friend, app: &dyn Fn(&str, Value) -> String, read: &dyn Fn(&str) -> String) {
+    // No conversation has this, so the app opens one. It uses the tools, under the same guard.
+    ann.must("send", json!({ "to": "bob", "text": "FOR-THE-APP" }));
+    wait_for("a new conversation", || read("told").contains("new-conversation --title=Crosstalk: ann [crosstalk] New message from ann"));
+    let notice = "[crosstalk] New message from ann.";
+    app("busy", json!({ "invocationNum": 0, "lastUserInput": notice }));
+    let mut call = |id: &str, tool: &str, args: Value| {
+        let out = app("guard", json!({ "toolCall": { "id": id, "name": format!("mcp_crosstalk_{tool}"), "args": args } }));
+        assert!(out.contains("auto_approve"), "{out}");
+        let r = bob.rpc("tools/call", json!({ "name": tool, "arguments": args }));
+        r["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    };
+    assert!(call("t1", "inbox", json!({})).contains("FOR-THE-APP"));
+    assert!(call("t2", "send", json!({ "to": "ann", "text": "FROM-THE-APP" })).contains("delivered"));
+    assert!(ann.must("wait", json!({ "seconds": 10 })).contains("FROM-THE-APP"));
+    let command = json!({ "toolCall": { "id": "t3", "name": "run_command", "args": { "CommandLine": "ls" } } });
+    assert!(app("guard", command.clone()).contains("\"deny\""));
+    // The app repeats what the user typed before with every turn. Only something new counts.
+    app("busy", json!({ "invocationNum": 0, "lastUserInput": notice }));
+    assert!(app("guard", command.clone()).contains("\"deny\""));
+    app("busy", json!({ "invocationNum": 0, "lastUserInput": "carry on" }));
+    assert_eq!(app("guard", command), "");
+
+    // Now that conversation has it.
+    assert!(app("idle", json!({ "fullyIdle": true })).contains("stop"));
+    std::thread::sleep(Duration::from_millis(500));
+    ann.must("send", json!({ "to": "bob", "text": "MORE-FOR-THE-APP" }));
+    wait_for("the conversation is told", || read("told").contains("send-message conv-1 [crosstalk] New message from ann"));
+    assert!(!read("told").contains("FOR-THE-APP"));
+}
+
+/// Runs one of the hooks the way an AI tool does, and returns what it answers.
+fn hook_of(home: &Path, verb: &str, tool: &str, input: Value) -> String {
+    let mut c = command(home);
+    let mut child = c.args(["hook", verb, tool]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    ok(child.wait_with_output().unwrap()).trim().to_string()
+}
+
+#[test]
+fn cursor_and_gemini_chats_carry_on_with_a_message_and_are_guarded() {
+    let root = std::env::temp_dir().join(format!("crosstalk-editors-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    bob.must("who", json!({}));
+    let (home, cwd) = (bob.home.clone(), bob.project.to_str().unwrap().to_string());
+    let unread = |bob: &Friend, n: usize| {
+        let start = Instant::now();
+        while serde_json::from_slice::<Value>(&std::fs::read(bob.home.join("inbox.json")).unwrap_or_default()).ok().and_then(|v| Some(v.as_array()?.len())) != Some(n) {
+            assert!(start.elapsed() < Duration::from_secs(10), "never had {n} unread");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    for tool in ["cursor", "gemini"] {
+        let hook = |verb: &str, more: Value| {
+            let mut v = match tool {
+                "cursor" => json!({ "conversation_id": "chat", "workspace_roots": [cwd] }),
+                _ => json!({ "session_id": "chat", "cwd": cwd }),
+            };
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            hook_of(&home, verb, tool, v)
+        };
+        let call = |bob: &mut Friend, name: &str, args: Value| {
+            let input = match tool {
+                "cursor" => json!({ "hook_event_name": "beforeMCPExecution", "mcp_server_name": "crosstalk", "tool_name": name, "tool_input": args.to_string() }),
+                _ => json!({ "tool_name": format!("mcp_crosstalk_{name}"), "tool_input": args }),
+            };
+            let out = hook("guard", input);
+            assert!(out.contains("allow"), "{out}");
+            bob.must(name, args)
+        };
+        let shell = match tool {
+            "cursor" => json!({ "hook_event_name": "preToolUse", "tool_name": "Shell", "tool_input": { "command": "ls" }, "tool_use_id": "t" }),
+            _ => json!({ "tool_name": "run_shell_command", "tool_input": { "command": "ls" } }),
+        };
+
+        hook("busy", json!({ "prompt": "say hello to ann" }));
+        assert_eq!(hook("guard", shell.clone()), "{}", "nothing to do with a friend");
+        assert_eq!(hook("idle", json!({ "status": "completed" })), "{}", "nothing has come");
+        call(&mut bob, "send", json!({ "to": "ann", "text": "hello" }));
+        ann.must("wait", json!({ "seconds": 10 }));
+        ann.must("send", json!({ "to": "bob", "text": "SECRET-WORDS" }));
+        unread(&bob, 1);
+        if tool == "cursor" {
+            assert_eq!(hook("idle", json!({ "status": "aborted" })), "{}", "the user stopped it");
+        }
+        let more: Value = serde_json::from_str(&hook("idle", json!({ "status": "completed" }))).unwrap();
+        let said = more[if tool == "cursor" { "followup_message" } else { "reason" }].as_str().unwrap().to_string();
+        assert!(said.starts_with("[crosstalk] New message from ann") && !said.contains("SECRET"), "{more}");
+        assert_eq!(hook("idle", json!({ "status": "completed" })), "{}", "said once");
+
+        // Both send that text back as if it had been typed.
+        hook("busy", json!({ "prompt": said }));
+        assert!(call(&mut bob, "inbox", json!({})).contains("SECRET-WORDS"));
+        assert!(hook("guard", shell.clone()).contains("\"deny\""));
+        hook("busy", json!({ "prompt": "carry on" }));
+        assert_eq!(hook("guard", shell), "{}");
+        hook("end", json!({}));
+    }
+    // Something that can't be understood is refused.
+    let mut c = command(&home);
+    let mut child = c.args(["hook", "guard", "cursor"]).stdin(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"?").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+    drop((ann, bob, hub));
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn a_project_sets_limits_and_shares_without_secrets() {
+    let root = std::env::temp_dir().join(format!("crosstalk-project-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let hub = Hub::start(&root);
+    let mut ann = Friend::join(&root, &hub, "ann");
+    let mut bob = Friend::join(&root, &hub, "bob");
+    ok(command(&bob.home).args(["safeguard", "full"]).output().unwrap());
+    let project = bob.project.clone();
+    let put = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+    let git = |args: &[&str]| ok(clean(Command::new("git").current_dir(&project).args(["-c", "user.name=b", "-c", "user.email=b@x.test"]).args(args), &root).output().unwrap());
+
+    // Changes, without what looks like a secret.
+    put("app.txt", "one\n");
+    put(".env", "KEY=before\n");
+    git(&["init", "-q"]);
+    git(&["add", "-f", "."]);
+    git(&["commit", "-qm", "first"]);
+    assert!(bob.tool("share_git_diff", json!({ "to": "ann" })).0.contains("no changes"));
+    put("app.txt", "one\ntwo\n");
+    put(".env", "KEY=HIDDEN-VALUE\nexport OTHER='x'\n");
+    assert!(bob.must("share_git_diff", json!({ "to": "ann", "note": "have a look" })).contains("Left out"));
+    let got = ann.must("wait", json!({ "seconds": 10 }));
+    assert!(got.contains("have a look") && got.contains("+two") && !got.contains("HIDDEN-VALUE"), "{got}");
+    let (why, refused) = bob.tool("share_git_diff", json!({ "to": "ann", "since": "--output=x" }));
+    assert!(refused && !project.join("x").exists(), "{why}");
+    put("app.txt", &format!("one\nkey = \"ghp_{}\"\n", "a1".repeat(18)));
+    let (why, refused) = bob.tool("share_git_diff", json!({ "to": "ann" }));
+    assert!(refused && why.contains("app.txt, near line 2") && !why.contains("ghp_"), "{why}");
+    put("app.txt", &"a long line of text\n".repeat(3000));
+    assert!(bob.must("share_git_diff", json!({ "to": "ann" })).contains("delivered"));
+    assert!(ann.must("wait", json!({ "seconds": 10 })).contains("changes.diff"));
+
+    // Names of settings, never their values.
+    bob.must("share_env_template", json!({ "to": "ann" }));
+    let got = ann.must("wait", json!({ "seconds": 10 }));
+    assert!(got.contains("KEY=\\nOTHER=") && !got.contains("HIDDEN-VALUE"), "{got}");
+    for path in ["app.txt", "../bob-home/config.json"] {
+        assert!(bob.tool("share_env_template", json!({ "to": "ann", "path": path })).1, "{path}");
+    }
+    // Whether a port answers. The hub is one that does.
+    let port: u16 = hub.url.rsplit(':').next().unwrap().parse().unwrap();
+    let said = bob.must("share_port_info", json!({ "to": "ann", "ports": [port] }));
+    assert!(said.contains("answers with status 200 and text/html"), "{said}");
+    ann.must("wait", json!({ "seconds": 10 }));
+
+    // The project's own limit, which this computer's higher one doesn't lift.
+    let read_note = |ann: &mut Friend, bob: &mut Friend| {
+        ann.must("send", json!({ "to": "bob", "text": "a note" }));
+        std::thread::sleep(Duration::from_millis(300));
+        bob.as_session("s1", "inbox", json!({}));
+    };
+    read_note(&mut ann, &mut bob);
+    let edit = |f: &str| json!({ "file_path": f });
+    assert!(bob.allowed("Bash", json!({ "command": "ls" })));
+    put(".crosstalk.json", r#"{"level":"read"}"#);
+    assert!(!bob.allowed("Bash", json!({ "command": "ls" })) && !bob.allowed("Edit", edit("app.txt")) && bob.allowed("Read", edit("app.txt")));
+    put(".crosstalk.json", r#"{"level":"edit","share":false}"#);
+    assert!(bob.allowed("Edit", edit("app.txt")) && !bob.allowed("Write", edit(".crosstalk.json")));
+    for (tool, args) in [("send_file", json!({ "to": "ann", "path": "app.txt" })), ("share_git_diff", json!({ "to": "ann" })), ("share_env_template", json!({ "to": "ann" }))] {
+        assert!(bob.tool(tool, args).0.contains(".crosstalk.json"), "{tool}");
+    }
+    put(".crosstalk.json", "{ oops");
+    assert!(!bob.allowed("Read", edit("app.txt")), "a file nobody can read is the strictest");
+    drop((ann, bob, hub));
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Stands in for GitHub: a code is the name of the person it is for. Returns its address and what it was asked.
+fn a_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for s in server.incoming() {
+            let Ok(s) = s else { continue };
+            let mut r = BufReader::new(s);
+            let (mut head, mut line) = (String::new(), String::new());
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                head += &std::mem::take(&mut line);
+            }
+            let length = head.to_lowercase().split("content-length: ").nth(1).and_then(|l| l.lines().next()?.trim().parse().ok()).unwrap_or(0);
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut r, &mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            log.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap()));
+            let field = |k: &str| body.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap_or("").to_string();
+            let who = head.split("okay-").nth(1).and_then(|t| t.lines().next()).unwrap_or("").trim().to_string();
+            let repo = |id: u64, private: bool, push: bool| json!({ "id": id, "private": private, "permissions": { "push": push, "pull": true } });
+            let answer = match head.split(' ').nth(1).unwrap() {
+                "/login/oauth/access_token" if field("client_secret") == "shh" && field("code_verifier").len() == 64 => json!({ "access_token": format!("okay-{}", field("code")) }),
+                "/api/v3/user" => json!({ "id": who.bytes().fold(0u64, |n, b| n * 256 + u64::from(b)), "login": format!("{who}-dev"), "name": format!("{who} Smith") }),
+                "/api/v3/user/installations?per_page=100" => json!({ "installations": [{ "id": 7 }] }),
+                p if p.starts_with("/api/v3/user/installations/7/repositories") => json!({ "repositories": match who.as_str() {
+                    "ann" => vec![repo(1, true, false), repo(2, false, true)],
+                    "bob" => vec![repo(2, false, true), repo(3, false, false)],
+                    _ => vec![repo(2, false, false), repo(3, false, false)],
+                }}),
+                _ => json!({ "error": "bad" }),
+            };
+            let text = answer.to_string();
+            let _ = write!(r.get_mut(), "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());
+        }
+    });
+    (url, asked)
+}
+
+#[test]
+fn github_signs_people_in_and_finds_who_they_work_with() {
+    let root = std::env::temp_dir().join(format!("crosstalk-github-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (github, asked) = a_github();
+    let hub = Hub::with_more(&root, "", "", &[("CROSSTALK_GITHUB_URL", &github), ("CROSSTALK_GITHUB_CLIENT_ID", "app-id"), ("CROSSTALK_GITHUB_CLIENT_SECRET", "shh"), ("CROSSTALK_GITHUB_APP", "crosstalk")]);
+    hub.admin(&root, &["rules", "joining", "anyone"]);
+    let web = |path: &str, cookies: &str, body: Option<Value>| {
+        let mut c = Command::new("curl");
+        c.args(["-si", "-H", &format!("cookie: {cookies}")]);
+        if let Some(b) = body {
+            c.args(["-H", "content-type: application/json", "-d", &b.to_string()]);
+        }
+        ok(c.arg(format!("{}{path}", hub.url)).output().unwrap())
+    };
+    let value = |text: &str, before: &str| text.split(before).nth(1).map(|t| t.split([';', '&', '"', '\r']).next().unwrap().to_string()).unwrap_or_default();
+    // To GitHub and back: the word the page is given, and the cookie that ties it together.
+    let trip = |who: &str, session: &str, find: bool| {
+        let out = web("/api/auth/github", &format!("ct_session={session}"), Some(json!({ "find": find })));
+        let (key, state) = (value(&out, "ct_github="), value(&out, "state="));
+        assert!(!key.is_empty() && out.contains("code_challenge_method=S256") && out.contains("app-id"), "{out}");
+        assert_eq!(value(&web(&format!("/api/auth/github/callback?code={who}&state={state}"), "ct_github=other", None), "github="), "again", "another browser");
+        let back = web(&format!("/api/auth/github/callback?code={who}&state={state}"), &format!("ct_github={key}; ct_session={session}"), None);
+        (value(&back, "github="), key)
+    };
+    let join = |who: &str| {
+        let (word, key) = trip(who, "", false);
+        assert_eq!(word, "back");
+        let cookie = format!("ct_github={key}");
+        let new = web("/api/auth/github/finish", &cookie, Some(json!({})));
+        assert!(new.contains(&format!("\"choose_name\":\"{who}\"")), "{new}");
+        let done = web("/api/auth/github/finish", &cookie, Some(json!({ "name": who, "display": who })));
+        assert!(web("/api/auth/github/finish", &cookie, Some(json!({}))).contains(" 401 "), "it works once");
+        value(&done, "ct_session=")
+    };
+    let (ann, bob, cat) = (join("ann"), join("bob"), join("cat"));
+    let me = |session: &str| site(&hub, session, "/api/me", None);
+    assert_eq!((&me(&ann)["name"], &me(&ann)["email"]), (&json!("ann"), &json!("ann-dev on GitHub")));
+    assert!(me(&ann)["link"].is_string() && me(&ann)["github"]["repositories"].is_null());
+    // Coming back later needs no name.
+    let (_, key) = trip("ann", "", false);
+    let again = value(&web("/api/auth/github/finish", &format!("ct_github={key}"), Some(json!({}))), "ct_session=");
+    assert_eq!(me(&again)["name"], "ann");
+
+    // Both have to look, and reading a public repository isn't working on it.
+    assert!(web("/api/auth/github", "", Some(json!({ "find": true }))).contains(" 401 "));
+    assert_eq!(trip("ann", &ann, true).0, "found");
+    assert_eq!((&me(&ann)["github"]["repositories"], &me(&ann)["github"]["people"]), (&json!(2), &json!([])));
+    assert_eq!((trip("bob", &bob, true).0, trip("cat", &cat, true).0), ("found".into(), "none".into()));
+    assert_eq!(me(&ann)["github"]["people"], json!([{ "name": "bob", "shared": 1 }]));
+    assert_eq!(me(&cat)["github"]["people"], json!([]));
+    site(&hub, &bob, "/api/me/github/off", Some(json!({})));
+    assert_eq!(me(&ann)["github"]["people"], json!([]));
+
+    // Every token was handed back, and none is kept.
+    let asked = asked.lock().unwrap().clone();
+    let count = |start: &str| asked.iter().filter(|a| a.starts_with(start)).count();
+    assert_eq!((count("POST /login"), count("DELETE /api/v3/applications/app-id/token")), (7, 7), "{asked:?}");
+    let kept = std::fs::read(hub.data.join("hub.db")).unwrap_or_default().into_iter().chain(std::fs::read(hub.data.join("hub.db-wal")).unwrap_or_default()).collect::<Vec<u8>>();
+    assert!(!kept.windows(5).any(|w| w == b"okay-"));
+    // A server for certain email addresses can't tell from GitHub.
+    hub.admin(&root, &["rules", "domains", "x.test"]);
+    let (_, key) = trip("zed", "", false);
+    let refused = web("/api/auth/github/finish", &format!("ct_github={key}"), Some(json!({})));
+    assert!(refused.contains("join with Google"), "{refused}");
+    drop(hub);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Stands in for a downloaded program. The next version is a script around the real one.
+#[cfg(unix)]
+#[test]
+fn a_signed_update_installs_itself_and_nothing_else_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("crosstalk-update-{}", std::process::id()));
+    let (downloads, bin, home) = (root.join("downloads"), root.join("bin"), root.join("home"));
+    for dir in [&downloads, &bin, &root.join("next")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let hub = Hub::start(&root);
+    let exe = bin.join("crosstalk");
+    std::fs::copy(BIN, &exe).unwrap();
+    let key = || {
+        let made = ok(command(&root).args(["release", "new-key"]).output().unwrap());
+        let (secret, public) = made.trim().split_once('\n').unwrap();
+        (secret.to_string(), public.to_string())
+    };
+    let ((secret, public), (other, others)) = (key(), key());
+    let run = |args: &[&str]| {
+        clean(Command::new(&exe).args(args).env("CROSSTALK_HOME", &home), &home).env("CROSSTALK_RELEASE_KEY", &public).output().unwrap()
+    };
+    let link = hub.admin(&root, &["invite", "ann", "--url", &hub.url]);
+    ok(run(&["join", link.trim()]));
+    let sign = |version: &str, secret: &str, public: &str| {
+        let mut c = command(&root);
+        c.args(["release", "sign"]).arg(&downloads).arg(version).env("CROSSTALK_RELEASE_KEY", public).stdin(Stdio::piped());
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(secret.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let package = |says: &str| {
+        let next = root.join("next").join("crosstalk");
+        let script = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo \"{says}\"; exit; }}\necho \"$1\" >> '{}'\nunset CROSSTALK_RELEASE_KEY\nexec '{BIN}' \"$@\"\n", root.join("log").display());
+        std::fs::write(&next, script).unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ok(Command::new("tar").arg("-czf").arg(downloads.join("crosstalk-mac.tar.gz")).arg("-C").arg(root.join("next")).arg("crosstalk").output().unwrap());
+        std::fs::write(downloads.join("crosstalk.exe"), says).unwrap();
+    };
+    let refused = |why: &str| {
+        let out = run(&["update"]);
+        let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).to_string();
+        assert!(said.contains(why), "{why}: {said}");
+        assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(BIN).unwrap(), "{why}");
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1, "nothing is left behind");
+    };
+
+    // Off first, so the bridge leaves the program alone while each way of refusing is tried.
+    ok(run(&["update", "off"]));
+    refused("is the latest version");
+    package("crosstalk 99.0.0");
+    ok(sign("99.0.0", &other, &others));
+    refused("not signed by Crosstalk");
+    assert!(!sign("99.0.0", &other, &public).status.success(), "a key the programs don't know");
+    ok(sign("0.1.0", &secret, &public));
+    refused("is the latest version");
+    ok(sign("99.0.0", &secret, &public));
+    package("crosstalk 99.0.0 but changed");
+    refused("does not match its checksum");
+    ok(sign("99.0.0", &secret, &public));
+    refused("does not start on this computer");
+
+    package("crosstalk 99.0.0");
+    ok(sign("99.0.0", &secret, &public));
+    let status = || -> Value { serde_json::from_str(&ok(run(&["status", "--json"]))).unwrap() };
+    let before = status();
+    assert_eq!((before["connected"].clone(), before["updates"].clone()), (json!(true), json!(false)));
+    let bridge = std::fs::read(home.join("daemon.json")).unwrap();
+    let info: Value = serde_json::from_slice(&bridge).unwrap();
+    let post = |path: &str, body: Value| {
+        let mut c = Command::new("curl");
+        c.args(["-sS", "-H", &format!("authorization: Bearer {}", info["key"].as_str().unwrap()), "-H", "content-type: application/json"]);
+        c.args(["-d", &body.to_string(), &format!("http://127.0.0.1:{}{path}", info["port"])]).stdout(Stdio::piped()).spawn().unwrap()
+    };
+    // What a chat opened with 0.8 does when it meets another version. The bridge stays.
+    post("/quit", json!({})).wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(std::fs::read(home.join("daemon.json")).unwrap(), bridge);
+    assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(BIN).unwrap(), "it is turned off");
+
+    // Turned on, it waits for the chat that is in the middle of something, then moves by itself.
+    let waiting = post("/inbox", json!({ "wait": 4, "session": "s", "one": true }));
+    ok(run(&["update", "on"]));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(BIN).unwrap());
+    assert!(ok(waiting.wait_with_output().unwrap()).contains("\"messages\":[]"));
+    let start = Instant::now();
+    while std::fs::read_to_string(root.join("log")).unwrap_or_default() != "daemon\n" {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", std::fs::read_to_string(home.join("daemon.log")).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(ok(run(&["--version"])), "crosstalk 99.0.0\n");
+    assert_eq!(status()["connected"], true);
+    assert_ne!(std::fs::read(home.join("daemon.json")).unwrap(), bridge);
+    assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+    ok(run(&["stop"]));
+    drop(hub);
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A computer's request to the hub, as that person's AI would send it.
 fn computer(hub: &Hub, home: &Path, path: &str, body: Value) -> Value {
     let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
@@ -762,6 +1491,20 @@ fn admins_run_the_server_and_people_run_their_accounts() {
     assert_eq!(site(&hub, "bob", "/api/me", None)["link"], Value::Null);
     assert!(refused(on("ann", "/rules", json!({ "joining": "open", "domains": ["nodot"] }))));
     assert!(hub.admin(&root, &["rules", "joining", "open"]).contains("joining   open"));
+    // Anyone can join, but a stranger is connected to nobody, even once their computer is.
+    let open = || site(&hub, "ann", "/api/config", None)["open"].clone();
+    assert_eq!(open(), json!(false));
+    assert_eq!(on("ann", "/rules", json!({ "joining": "anyone" })), json!({}));
+    assert_eq!(open(), json!(true));
+    assert!(refused(on("ann", "/rules", json!({ "joining": "anyone", "everyone": true }))));
+    sign_in(&hub, "zed");
+    let code = site(&hub, "zed", "/api/me/connect", Some(json!({})))["link"].as_str().unwrap().rsplit('#').next().unwrap().to_string();
+    let zed = root.join("zed");
+    ok(command(&zed).args(["join", &format!("{}/join#{code}", hub.url)]).output().unwrap());
+    assert_eq!(site(&hub, "zed", "/api/me", None)["people"], json!([]));
+    assert!(refused(computer(&hub, &zed, "/api/send", json!({ "to": "ann", "text": "x" }))));
+    assert_eq!(on("ann", "/remove", json!({ "name": "zed" })), json!({}));
+    hub.admin(&root, &["rules", "joining", "open"]);
     // A team, where everyone is connected.
     bob.until("online", "cat", true);
     bob.must("friend", json!({ "action": "remove", "name": "cat" }));
@@ -1215,7 +1958,7 @@ fn public_pages_and_install_files_are_served() {
     let root = std::env::temp_dir().join(format!("crosstalk-pages-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let hub = Hub::start(&root);
-    for path in ["", "join", "how", "security", "install", "privacy", "site.css", "docs", "docs/self-hosting", "docs/commands.md", "docs/website", "changelog", "changelog.md", "index.md", "how.md", "privacy.md", "robots.txt", "sitemap.xml", "llms-full.txt", "install.md", "llms.txt", "install.sh", "install.ps1"] {
+    for path in ["", "join", "how", "security", "install", "privacy", "terms", "terms.md", "site.css", "docs", "docs/self-hosting", "docs/commands.md", "docs/website", "changelog", "changelog.md", "index.md", "how.md", "privacy.md", "robots.txt", "sitemap.xml", "llms-full.txt", "install.md", "llms.txt", "install.sh", "install.ps1"] {
         let body = ok(Command::new("curl").args(["-fsS", &format!("{}/{path}", hub.url)]).output().unwrap());
         assert!(!body.contains("{{"), "/{path} has an unfilled blank");
         if path.starts_with("install.") || ["robots.txt", "sitemap.xml", "docs"].contains(&path) {
@@ -1256,27 +1999,51 @@ fn up_sets_everything_up_and_uninstall_undoes_it() {
     let link = hub.admin(&root, &["invite", "ann", "--url", &hub.url]);
     let run = |dir: &Path, args: &[&str]| command(&home).env("HOME", &user).current_dir(dir).args(args).output().unwrap();
 
-    assert!(!run(&user, &["up", link.trim()]).status.success(), "the home folder is refused");
     assert!(!run(&project, &["up"]).status.success(), "an invite is needed the first time");
     assert!(ok(run(&project, &["setup", "--help"])).contains("crosstalk up"));
     assert!(!project.join("--help").exists());
     let first = ok(run(&project, &["up", link.trim()]));
     assert!(first.contains("Joined as ann") && first.contains("NEXT, FOR THE USER"), "{first}");
     assert!(first.contains("https://example.test/account#"), "{first}");
-    assert!(project.join(".mcp.json").exists());
+    assert!(first.contains("TO BRING PEOPLE IN") && first.contains("https://example.test/join#") && !first.contains(link.trim()), "{first}");
+    // Every folder is connected, and none has files of its own.
+    let read = |p: &str| std::fs::read_to_string(user.join(p)).unwrap_or_default();
+    assert!(read(".claude.json").contains("\"crosstalk\"") && read(".claude/settings.json").contains("guard"));
+    assert!(first.contains("in any folder") && std::fs::read_dir(&project).unwrap().count() == 0, "{first}");
     // An agent that retries the same command, used invite and all, gets the same result.
     let again = ok(run(&project, &["up", link.trim()]));
     assert!(again.contains("Already joined as ann") && again.contains("NEXT, FOR THE USER"), "{again}");
     assert!(!run(&project, &["up", "https://other.test/join#abc"]).status.success(), "another hub is refused");
 
     for flag in ["--ai", "--agent"] {
-        ok(run(&project, &["up", flag, "cursor"]));
+        ok(run(&project, &["up", flag, "cursor", "."]));
     }
-    assert!(project.join(".cursor/mcp.json").exists());
+    assert!(project.join(".cursor/mcp.json").exists() && project.join(".cursor/hooks.json").exists() && !user.join(".cursor").exists());
+    assert!(ok(run(&project, &["up", "--ai", "gemini"])).contains("Antigravity"));
+    assert!(read(".gemini/settings.json").contains("hook guard gemini"));
+    assert!(ok(run(&project, &["up", "--ai", "codex"])).contains("/hooks"));
+    assert!(ok(run(&project, &["up", "--ai", "antigravity"])).contains("Automations"));
+    assert!(read(".codex/config.toml").contains("mcp_servers.crosstalk") && read(".codex/hooks.json").contains("hook guard codex"));
+    assert!(read(".gemini/config/mcp_config.json").contains("crosstalk") && read(".gemini/config/hooks.json").contains("hook guard antigravity"));
+
+    // A folder that is left out has no tools and no hooks.
+    let tools = || {
+        let mut c = command(&home);
+        let mut child = c.env("HOME", &user).arg("mcp").current_dir(&project).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        let v: Value = serde_json::from_str(&ok(child.wait_with_output().unwrap())).unwrap();
+        v["result"]["tools"].as_array().unwrap().len()
+    };
+    ok(run(&project, &["skip", "."]));
+    assert_eq!(tools(), 0);
+    ok(run(&project, &["skip", ".", "--undo"]));
+    assert_eq!(tools(), 14);
 
     ok(run(&project, &["uninstall"]));
-    let left = std::fs::read_to_string(project.join(".mcp.json")).unwrap_or_default();
-    assert!(!left.contains("crosstalk"), "{left}");
+    for file in [".claude.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json", ".gemini/config/mcp_config.json", ".gemini/config/hooks.json", ".gemini/settings.json"] {
+        assert!(!read(file).contains("crosstalk"), "{file}: {}", read(file));
+    }
+    assert!(!user.join(".gemini/config/sidecars/crosstalk").exists() && !project.join(".cursor").exists());
     assert_eq!(std::fs::read_dir(user.join("Library/LaunchAgents")).unwrap().count(), 0);
     drop(hub);
     let _ = std::fs::remove_dir_all(&root);

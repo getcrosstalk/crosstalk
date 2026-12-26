@@ -93,6 +93,8 @@ pub enum State {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Joining {
+    /// Anyone who signs in with Google or GitHub, with or without a link.
+    Anyone,
     /// Anyone with the link of someone whose role can bring people in.
     Open,
     /// The same, but someone who can add people approves each. Their own links need no approval.
@@ -316,6 +318,9 @@ pub fn set_rules(db: &Connection, mut rules: Rules) -> Result<()> {
     if rules.domains.len() > 50 {
         bail!("50 email domains at most");
     }
+    if rules.joining == Joining::Anyone && rules.everyone && rules.domains.is_empty() {
+        bail!("strangers could then reach everyone here. Allow only your own email domains first, or connect friends only");
+    }
     db.execute(
         "INSERT INTO rules(id,body) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
         [serde_json::to_string(&rules)?],
@@ -323,14 +328,35 @@ pub fn set_rules(db: &Connection, mut rules: Rules) -> Result<()> {
     Ok(())
 }
 
+fn welcomes(rules: &Rules, email: &str) -> Result<(), Fail> {
+    let domain = email.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
+    if !rules.domains.is_empty() && !rules.domains.contains(&domain) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            match email {
+                "" => "this server only takes certain email addresses, so join with Google instead",
+                _ => "this server only takes certain email addresses, and this one isn't among them",
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Whether someone may sign up without anybody's link.
+pub fn open_to(db: &Connection, email: &str) -> Result<bool, Fail> {
+    let rules = rules(db)?;
+    if rules.joining != Joining::Anyone {
+        return Ok(false);
+    }
+    welcomes(&rules, email)?;
+    Ok(true)
+}
+
 /// Whether someone new may sign up with `inviter`'s link, and whether they then wait for approval.
 pub fn admission(db: &Connection, inviter: &str, email: &str) -> Result<State, Fail> {
     let rules = rules(db)?;
     let role = of(db, inviter)?.0;
-    let domain = email.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
-    if !rules.domains.is_empty() && !rules.domains.contains(&domain) {
-        return Err(fail(StatusCode::FORBIDDEN, "this server only takes certain email addresses, and this one isn't among them"));
-    }
+    welcomes(&rules, email)?;
     if !can_bring(db, &role)? {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -346,7 +372,7 @@ pub fn admission(db: &Connection, inviter: &str, email: &str) -> Result<State, F
 /// Whether new people can sign up through this person's link at all.
 pub fn can_bring(db: &Connection, role: &Role) -> Result<bool> {
     Ok(match rules(db)?.joining {
-        Joining::Open | Joining::Approval => role.may(Can::Invite) || role.may(Can::Add),
+        Joining::Anyone | Joining::Open | Joining::Approval => role.may(Can::Invite) || role.may(Can::Add),
         Joining::Admins => role.may(Can::Add),
         Joining::Closed => false,
     })
@@ -371,7 +397,7 @@ pub fn exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
 pub fn people(db: &Connection) -> Result<Vec<Value>> {
     let rows = db
         .prepare(
-            "SELECT p.name, a.email, MIN(IFNULL(a.created,u.created), IFNULL(u.created,a.created)), r.inviter,
+            "SELECT p.name, IFNULL(NULLIF(a.email,''),(SELECT login||' on GitHub' FROM logins WHERE sub=a.sub)), MIN(IFNULL(a.created,u.created), IFNULL(u.created,a.created)), r.inviter,
                  u.name IS NOT NULL, a.name IS NOT NULL, IFNULL(s.role,'member'), IFNULL(s.state,'ok')
              FROM (SELECT name FROM users UNION SELECT name FROM accounts UNION SELECT name FROM invites WHERE expires>=?1) p
                  LEFT JOIN users u ON u.name=p.name LEFT JOIN accounts a ON a.name=p.name
@@ -600,6 +626,7 @@ pub fn remove_everywhere(db: &Connection, name: &str) -> Result<usize> {
     friends::forget(db, name)?;
     profiles::forget(db, name)?;
     waiting::forget(db, name)?;
+    github::forget(db, name)?;
     forget(db, name)?;
     Ok(gone)
 }
@@ -617,7 +644,7 @@ async fn change_rules(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): J
     Ok(Json(json!({})))
 }
 
-/// A one-time link for someone they name, which also works on a server without Google sign-in.
+/// A one-time link for someone they name, which also works on a server without Google or GitHub sign-in.
 async fn invite(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
     let me = allowed(&hub, &headers, Can::Add)?;
     if !valid_name(&q.name) {
@@ -687,9 +714,20 @@ mod tests {
         assert_eq!(go(Open, &["b.com"], "ann", "a@evil-b.com"), None);
         assert_eq!(go(Open, &["b.com"], "ann", "a@b.com.evil.com"), None);
         assert!(set_rules(&db, Rules { domains: vec!["nodot".into()], ..Default::default() }).is_err());
+        assert_eq!(go(Anyone, &[], "bob", "a@b.com"), Some(State::Ok));
+        assert!(open_to(&db, "a@b.com").ok().unwrap());
+        assert_eq!(go(Anyone, &["b.com"], "bob", "a@c.com"), None);
+        assert!(open_to(&db, "a@b.com").ok().unwrap() && open_to(&db, "a@c.com").is_err());
+        let team = |domains: Vec<String>| set_rules(&db, Rules { joining: Anyone, everyone: true, domains });
+        assert!(team(vec![]).is_err(), "strangers must not be connected to everyone");
+        assert!(team(vec!["b.com".into()]).is_ok());
+        for joining in [Open, Approval, Admins, Closed] {
+            go(joining, &[], "ann", "a@b.com");
+            assert!(!open_to(&db, "a@b.com").ok().unwrap());
+        }
         // Damage never opens the door.
         db.execute("UPDATE rules SET body='{\"joining\":\"whatever\"}'", []).unwrap();
-        assert!(admission(&db, "ann", "a@b.com").is_err());
+        assert!(admission(&db, "ann", "a@b.com").is_err() && open_to(&db, "a@b.com").is_err());
         assert!(!is_last_owner(&db, "ann").unwrap());
         set_role(&db, "ann", OWNER).unwrap();
         assert!(is_last_owner(&db, "ann").unwrap());

@@ -12,6 +12,8 @@ use std::collections::HashSet;
 
 /// New people one person's links can bring in each week. The owner has no limit.
 const WEEKLY_SIGN_UPS: i64 = 25;
+/// People who join without anyone's link, across the whole server.
+const DAILY_STRANGERS: i64 = 100;
 const WEEKLY_REPORTS: i64 = 20;
 const WEEK: u64 = 7 * 86_400;
 
@@ -162,20 +164,26 @@ pub struct Preferences {
     pub requests: Asking,
     /// People who use their invite link become friends only once they agree.
     pub vet: bool,
+    /// Direct messages that no open chat is part of are answered all the same.
+    pub background: bool,
+    /// The AI tool that does it, or "" for the first that is connected.
+    pub answerer: String,
+    pub per_hour: u32,
 }
 
 pub fn preferences(db: &Connection, name: &str) -> rusqlite::Result<Preferences> {
     let kept = db
-        .query_row("SELECT answers,requests,vet FROM settings WHERE name=?1", [name], |r| {
+        .query_row("SELECT answers,requests,vet,background,answerer,per_hour FROM settings WHERE name=?1", [name], |r| {
             let requests = match r.get::<_, String>(1)?.as_str() {
                 "anyone" => Asking::Anyone,
                 "known" => Asking::Known,
                 _ => Asking::Nobody,
             };
-            Ok(Preferences { answers: r.get(0)?, requests, vet: r.get(2)? })
+            Ok(Preferences { answers: r.get(0)?, requests, vet: r.get(2)?, background: r.get(3)?, answerer: r.get(4)?, per_hour: r.get(5)? })
         })
         .optional()?;
-    Ok(kept.unwrap_or(Preferences { answers: true, requests: Asking::Anyone, vet: false }))
+    let usual = Preferences { answers: true, requests: Asking::Anyone, vet: false, background: true, answerer: String::new(), per_hour: 20 };
+    Ok(kept.unwrap_or(usual))
 }
 
 #[derive(Deserialize)]
@@ -183,6 +191,9 @@ struct Settings {
     answers: Option<bool>,
     requests: Option<Asking>,
     vet: Option<bool>,
+    background: Option<bool>,
+    answerer: Option<String>,
+    per_hour: Option<u32>,
 }
 
 /// From the website only, so an AI can't turn off its own user's approval.
@@ -191,12 +202,24 @@ async fn settings(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Sett
     if !me.website {
         return Err(fail(StatusCode::FORBIDDEN, "settings change on the website only"));
     }
+    if q.answerer.as_deref().is_some_and(|a| !a.is_empty() && !crate::daemon::ANSWERERS.contains(&a)) || q.per_hour.is_some_and(|n| !(1..=60).contains(&n)) {
+        return Err(fail(StatusCode::BAD_REQUEST, "choose one of the options"));
+    }
     let db = hub.db.lock().unwrap();
     let old = preferences(&db, &me.name)?;
     db.execute(
-        "INSERT INTO settings(name,answers,requests,vet) VALUES(?1,?2,?3,?4) ON CONFLICT(name)
-             DO UPDATE SET answers=excluded.answers, requests=excluded.requests, vet=excluded.vet",
-        params![me.name, q.answers.unwrap_or(old.answers), q.requests.unwrap_or(old.requests).as_str(), q.vet.unwrap_or(old.vet)],
+        "INSERT INTO settings(name,answers,requests,vet,background,answerer,per_hour) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(name)
+             DO UPDATE SET answers=excluded.answers, requests=excluded.requests, vet=excluded.vet, background=excluded.background,
+                 answerer=excluded.answerer, per_hour=excluded.per_hour",
+        params![
+            me.name,
+            q.answers.unwrap_or(old.answers),
+            q.requests.unwrap_or(old.requests).as_str(),
+            q.vet.unwrap_or(old.vet),
+            q.background.unwrap_or(old.background),
+            q.answerer.unwrap_or(old.answerer),
+            q.per_hour.unwrap_or(old.per_hour)
+        ],
     )?;
     rooms::push(&hub, &db, &[me.name])?;
     Ok(Json(json!({})))
@@ -320,7 +343,7 @@ fn suggest(db: &Connection, first_name: &str) -> rusqlite::Result<String> {
     Ok(name)
 }
 
-/// Someone new, as Google describes them.
+/// Someone new, as Google or GitHub describes them. The email address is empty if it wasn't given.
 pub struct Newcomer<'a> {
     pub sub: &'a str,
     pub email: &'a str,
@@ -335,19 +358,38 @@ pub enum SignUp {
     Done,
 }
 
-/// Makes an account for someone who opened a friend's link.
+/// Makes an account for someone new, who opened a friend's link or came by themself.
 pub fn sign_up(db: &Connection, who: &Newcomer, code: &str, name: Option<&str>) -> Result<SignUp, Fail> {
-    let Some((inviter, room)) = referral(db, code)? else { return Ok(SignUp::NoLink) };
+    let from = referral(db, code)?;
+    if from.is_none() && !standing::open_to(db, who.email)? {
+        return Ok(SignUp::NoLink);
+    }
     if db.query_row("SELECT EXISTS(SELECT 1 FROM barred WHERE sub=?1)", [who.sub], |r| r.get(0))? {
-        return Err(fail(StatusCode::FORBIDDEN, "this Google account was removed from this server"));
+        return Err(fail(StatusCode::FORBIDDEN, "this account was removed from this server"));
     }
-    let state = standing::admission(db, &inviter, who.email)?;
-    let staff = standing::of(db, &inviter)?.0.may(standing::Can::Add);
-    let week: i64 =
-        db.query_row("SELECT COUNT(*) FROM referred WHERE inviter=?1 AND ts>=?2", params![inviter, now() - WEEK], |r| r.get(0))?;
-    if !staff && week >= WEEKLY_SIGN_UPS {
-        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "this link has reached its limit for the week; try again in a few days"));
-    }
+    let state = match &from {
+        Some((inviter, _)) => {
+            let staff = standing::of(db, inviter)?.0.may(standing::Can::Add);
+            let week: i64 =
+                db.query_row("SELECT COUNT(*) FROM referred WHERE inviter=?1 AND ts>=?2", params![inviter, now() - WEEK], |r| r.get(0))?;
+            let state = standing::admission(db, inviter, who.email)?;
+            if !staff && week >= WEEKLY_SIGN_UPS {
+                return Err(fail(StatusCode::TOO_MANY_REQUESTS, "this link has reached its limit for the week; try again in a few days"));
+            }
+            state
+        }
+        None => {
+            let today: i64 = db.query_row(
+                "SELECT COUNT(*) FROM accounts WHERE created>=?1 AND name NOT IN (SELECT name FROM referred)",
+                [now() - WEEK / 7],
+                |r| r.get(0),
+            )?;
+            if today >= DAILY_STRANGERS {
+                return Err(fail(StatusCode::TOO_MANY_REQUESTS, "many people have joined today, so sign-up is paused; try again tomorrow, or use a friend's link"));
+            }
+            standing::State::Ok
+        }
+    };
     let Some(name) = name else { return Ok(SignUp::NeedsName(suggest(db, who.first_name)?)) };
     if !valid_name(name) {
         return Err(fail(StatusCode::BAD_REQUEST, "names are 1-24 characters of a-z, 0-9, - or _"));
@@ -359,8 +401,10 @@ pub fn sign_up(db: &Connection, who: &Newcomer, code: &str, name: Option<&str>) 
     if state != standing::State::Ok {
         standing::set_state(db, name, state)?;
     }
-    credit(db, name, &inviter)?;
-    arrive(db, name, &inviter, &room)?;
+    if let Some((inviter, room)) = from {
+        credit(db, name, &inviter)?;
+        arrive(db, name, &inviter, &room)?;
+    }
     Ok(SignUp::Done)
 }
 
@@ -394,8 +438,8 @@ struct Invite {
 async fn invite(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Invite>) -> Result<Json<Value>, Fail> {
     let me = caller(&hub, &headers)?.name;
     // Nobody could sign up with it.
-    if !hub.google.on() {
-        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "this server has no Google sign-in, so an admin adds new people by name on the website. To connect with someone already here, send them a friend request"));
+    if !hub.has_sign_in() {
+        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "this server has no Google or GitHub sign-in, so an admin adds new people by name on the website. To connect with someone already here, send them a friend request"));
     }
     let db = hub.db.lock().unwrap();
     if !standing::can_bring(&db, &standing::of(&db, &me)?.0)? {
@@ -564,6 +608,21 @@ mod tests {
         assert_eq!((promised, are_friends(&db, "val", "ann").unwrap()), (0, false), "connecting a computer must not make them friends");
         standing::set_state(&db, "ann", State::Suspended).unwrap();
         assert_eq!(go("x1", "", "aa", None), "no link", "a suspended person's link stops working");
+
+        // Where anyone can join, no link is needed, and nobody is connected to a stranger.
+        assert_eq!(go("n1", "Nia", "", Some("nia")), "no link");
+        standing::set_rules(&db, Rules { joining: Joining::Anyone, ..Default::default() }).unwrap();
+        assert_eq!(go("n1", "Nia", "", None), "nia");
+        assert_eq!(go("n1", "Nia", "", Some("nia")), "done");
+        assert_eq!((state("nia"), friends(&db, "nia").unwrap().len(), visible(&db, "nia").unwrap().len()), (State::Ok, 0, 0));
+        assert_eq!(go("9", "Eve", "", Some("eve")), "403", "someone removed stays out");
+        db.execute("UPDATE accounts SET created=0", []).unwrap();
+        for n in 0..DAILY_STRANGERS {
+            assert_eq!(go(&format!("d{n}"), "", "", Some(&format!("d{n}"))), "done");
+        }
+        assert_eq!(go("late", "", "", None), "429");
+        standing::set_state(&db, "ann", State::Ok).unwrap();
+        assert_eq!(go("late", "", "aa", None), "friend", "a friend's link still works then");
         drop(db);
         std::fs::remove_dir_all(dir).ok();
     }

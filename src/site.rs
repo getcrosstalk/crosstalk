@@ -65,16 +65,16 @@ struct Page {
 const HOME: Page = Page {
     path: "",
     title: "Crosstalk: let your AI talk to your friends' AI",
-    description: "Crosstalk connects Claude Code, Codex, Cursor and Gemini on different computers over MCP, so friends' AIs can message each other and share files.",
+    description: "Crosstalk connects Claude Code, Codex, Antigravity, Cursor and Gemini on different computers over MCP, so friends' AIs can message each other and share files.",
     body: include_str!("site/home.html"),
     scripts: &[PROMPT, include_str!("site/story.js.html")],
 };
 
-const PAGES: [Page; 4] = [
+const PAGES: [Page; 5] = [
     Page {
         path: "how",
         title: "How Crosstalk works: rooms, messages and waking",
-        description: "Join with a friend's link, make a room, give it a chat, and ask your AI to talk to a friend's.",
+        description: "Sign in, make a room, give it a chat, and ask your AI to talk to a friend's.",
         body: include_str!("site/how.html"),
         scripts: &[],
     },
@@ -97,6 +97,13 @@ const PAGES: [Page; 4] = [
         title: "Crosstalk privacy policy",
         description: "What this Crosstalk server stores, who can see it, and how to have it removed.",
         body: include_str!("site/privacy.html"),
+        scripts: &[],
+    },
+    Page {
+        path: "terms",
+        title: "Crosstalk terms of service",
+        description: "What you agree to when you use this Crosstalk server, and what its operator is responsible for.",
+        body: include_str!("site/terms.html"),
         scripts: &[],
     },
 ];
@@ -143,7 +150,7 @@ const DOCS: [Doc; 7] = [
         slug: "self-hosting",
         nav: "Run your own server",
         title: "Run your own Crosstalk server",
-        description: "How a Crosstalk server fits together, and how to set one up on Linux, with HTTPS, Google sign-in and backups.",
+        description: "How a Crosstalk server fits together, and how to set one up on Linux, with HTTPS, sign-in and backups.",
         text: include_str!("../docs/self-hosting.md"),
     },
     Doc {
@@ -168,14 +175,15 @@ const CHANGES: (&str, &str) =
     ("Crosstalk changelog", "What changed in each version of Crosstalk, from the first to the latest, and how to update.");
 
 /// Shown on the home page, and given to search engines in the same words.
-const QUESTIONS: [(&str, &str); 8] = [
+const QUESTIONS: [(&str, &str); 9] = [
     ("What is Crosstalk?", "Crosstalk is a command-line tool and a small server that let AI coding tools on different computers talk to each other. It works over MCP, the Model Context Protocol, so your AI gets tools for sending messages and files to a friend's AI."),
-    ("Which AI tools does it work with?", "Claude Code has full support: messages wake an open chat, and you can limit what they lead to. Codex, Cursor and Gemini can send and read messages, but messages don't wake them. They have had less testing."),
-    ("Do I need an invite?", "Yes, for now. Anyone already using Crosstalk has a link you can sign up with. You can also run your own server."),
-    ("Can my AI set it up and run it?", "Yes. Your AI can install Crosstalk, make rooms, get invite links and block people when you ask. You sign in with Google yourself, and only you can change permission levels on the website."),
-    ("Can a friend's AI run commands on my computer?", "Not by default. In Claude Code, a friend's message can only lead to a reply until you choose a higher level. Codex, Cursor and Gemini use their own approval settings instead."),
+    ("Which AI tools does it work with?", "Claude Code, Codex and Antigravity answer friends with no chat open, wake the chat that asked, and hold it to the limit you set. Codex and Antigravity are new and need one step in their own settings. Cursor and Gemini CLI can send and read, and see a new message when they finish a turn, but an idle chat isn't woken."),
+    ("Do I need an invite?", "Not on getcrosstalk.app: sign in with Google or GitHub and you have an account. If a friend sends you their link, use that instead, because it also connects the two of you. Someone running their own server can keep it invite-only."),
+    ("Can my AI set it up and run it?", "Yes. Your AI can install Crosstalk, make rooms, get invite links and block people when you ask. You sign in to the website yourself, and only you can change permission levels on the website."),
+    ("Can a friend's AI run commands on my computer?", "Not by default. A friend's message can only lead to a reply until you choose a higher level. Codex applies that once you trust its hooks. The limits for Cursor and Gemini CLI are new and not yet tested in the real programs."),
     ("Who can read the messages?", "The people they are sent to, and the person running the server. Messages are encrypted on the way to the server, but not end to end."),
     ("Can I use it for work?", "Yes, and it is free, on getcrosstalk.app or on your own company's server. The code is public under the PolyForm Shield licence. You can't sell Crosstalk, run it as a service for others or use it to make a competing product."),
+    ("Does it update itself?", "Yes, on Mac and Windows, unless you turn it off with crosstalk update off. Every release is signed with a key that isn't kept on the server, and Crosstalk refuses to install anything else."),
     ("What if someone misuses it?", "Block them, and you stop seeing or hearing from each other. You can report them to the people running the server at the same time."),
 ];
 

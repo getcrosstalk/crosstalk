@@ -5,27 +5,24 @@
 <script>
 {
 const $ = id => document.getElementById(id);
-const site = location.origin, input = $("invite"), note = $("note"), label = $("label");
+const site = location.origin, note = $("note"), label = $("label");
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-// Only an invite for this site goes into the prompt, so a stray paste can't add instructions.
-const valid = v => v.startsWith(site + "/join#") && /^[0-9a-f]+$/.test(v.slice(site.length + 6));
-// A friend's own link is for signing up. A personal invite, which is longer, goes to the AI.
-const signsUp = v => valid(v) && v.length === site.length + 22;
-const names = { claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini" };
+// The sign-in page sends personal invites here when the server has no website accounts. Everyone else signs in to get theirs.
+const link = /^#[0-9a-f]{32}$/.test(location.hash) ? site + "/join" + location.hash : "";
+const names = { claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini", antigravity: "Antigravity" };
 let agent = "claude";
 
-const prompt = link => `Set up Crosstalk for me in this project folder, so my AI can talk to my friends' AI.
+const prompt = () => `Set up Crosstalk for me, so my AI can talk to my friends' AI.
 Read ${site}/install.md and follow it. Tell me what each command does before you run it.
 Use: --ai ${agent}
 Invite: ${link}
 The invite works once and is private, so don't share it or put it in a file.`;
 
 function rest() {
-  const link = input.value.trim();
   $("bar").querySelector(".btn").classList.remove("done");
-  label.textContent = signsUp(link) ? "Sign up with this link" : "Copy prompt for " + names[agent];
-  note.textContent = !link ? (agent === "claude" ? "" : names[agent] + " can send and read messages, but only Claude Code wakes up for them.") : signsUp(link) ? "Sign in with Google first. Then you get your own prompt for your AI." : valid(link) ? "Invite added. Copy the prompt and paste it to " + names[agent] + "." : "That isn't an invite link for this site.";
-  document.getElementById("enter").href = "/account" + (valid(link) ? new URL(link).hash : "");
+  label.textContent = (link ? "Copy prompt for " : "Get your prompt for ") + names[agent];
+  note.textContent = ["codex", "antigravity"].includes(agent) ? names[agent] + " needs one more step in its own settings, which your AI tells you about."
+    : agent !== "claude" ? names[agent] + " can send and read messages, but doesn't wake up for them." : link ? "Your invite is in the prompt." : "Sign in first, then copy it.";
 }
 
 function slide() {
@@ -40,30 +37,24 @@ for (const b of document.querySelectorAll("[data-agent]")) b.onclick = () => {
   slide();
   const logo = $("logo");
   logo.toggleAttribute("data-mono", agent === "codex" || agent === "cursor");
-  logo.replaceChildren($("logo-" + agent).content.cloneNode(true));
+  logo.hidden = agent === "antigravity";
+  if (!logo.hidden) logo.replaceChildren($("logo-" + agent).content.cloneNode(true));
   if (!calm.matches) logo.animate([{ opacity: 0, scale: .6, rotate: "-40deg" }, { opacity: 1, scale: 1, rotate: "0deg" }], { duration: 380, easing: "cubic-bezier(.22,1,.36,1)" });
   rest();
 };
 document.fonts?.ready.then(slide); addEventListener("resize", slide); slide();
 
-input.oninput = rest;
 $("add").onsubmit = async e => {
   e.preventDefault();
-  const link = input.value.trim(), bar = $("bar");
-  if (!valid(link)) {
-    note.textContent = link ? "That isn't an invite link for this site." : "Paste the invite link your friend sent you first.";
-    bar.classList.remove("nudge"); void bar.offsetWidth; bar.classList.add("nudge");
-    return input.focus();
-  }
-  if (signsUp(link)) return location.assign(link);
+  const bar = $("bar");
+  if (!link) { sessionStorage.setItem("ai", agent); return location.assign("/account"); }
   try {
-    await navigator.clipboard.writeText(prompt(link));
+    await navigator.clipboard.writeText(prompt());
     bar.querySelector(".btn").classList.add("done");
     label.textContent = "Copied";
-    note.textContent = "Now paste it to " + names[agent] + " in your project folder.";
+    note.textContent = "Now paste it to " + names[agent] + ".";
   } catch { note.textContent = "Your browser blocked copying. Allow clipboard access, then press again."; }
 };
-// The sign-in page sends personal invites here when the server has no website accounts.
-if (/^#[0-9a-f]{32}$/.test(location.hash)) { input.value = site + "/join" + location.hash; rest(); }
+rest();
 }
 </script>

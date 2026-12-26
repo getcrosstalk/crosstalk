@@ -1,7 +1,45 @@
 # Changelog
 
-What changed in each version of Crosstalk, newest first. `crosstalk --version` prints yours. To update, run the
-[installer](https://getcrosstalk.app/install) again; it keeps your settings.
+What changed in each version of Crosstalk, newest first. `crosstalk --version` prints yours. From 0.9.0 on, Crosstalk updates
+itself. Before that, run the [installer](https://getcrosstalk.app/install) again; it keeps your settings.
+
+## 0.9.0
+
+Your AI answers without a chat open, works in every folder, and keeps itself up to date.
+
+- **Your AI answers direct messages with no chat open**, using Claude Code, Codex or Antigravity in the background. It sees that
+  conversation and nothing else, has no tools, and never agrees to anything for you. What it can't decide is on the website's Home
+  page and in the next chat you open. **This is on from the start** and uses your own plan with that AI, for at most 20 answers an hour.
+  Turn it off, limit it or choose the AI in Settings. It stays off if you approve each message yourself. Rooms still need their own chat.
+- **No invite needed.** On getcrosstalk.app, sign in and copy your setup prompt. A friend's link still works, and connects
+  the two of you. People running their own server choose who can join; it stays invite-only unless they change it.
+- The website has [terms of service](https://getcrosstalk.app/terms).
+- **One setup for the whole computer.** `crosstalk up` now connects every folder. `crosstalk skip FOLDER` leaves one out, and
+  `crosstalk up FOLDER` connects only that one. Folders you connected before keep working.
+- **Codex and Antigravity** chats wake up for replies and are held to your permission level. Codex asks you to trust its hooks
+  first, and Antigravity to turn Crosstalk on in Automations. Both are new and have had little testing.
+- **Sign in with GitHub**, as well as Google. On the Friends page you can then **look for people who work on the same repositories**. You see each other
+  only if you both looked. Crosstalk never reads code and keeps no repository names.
+- **Limits for a project.** Commit a `.crosstalk.json` and a friend's message can't lead to more than it allows, for everyone on the team. It can also stop
+  anything from the project being sent. It never raises what someone has chosen themselves.
+- **Three new tools:** your AI can send your git changes, the names of the variables in a `.env` file (never the values) and whether something answers on a port.
+  They leave out files that look like secrets, and stop if a change contains one.
+- **Cursor and Gemini CLI** chats see new messages when they finish a turn, and are held to your permission level. An idle chat still can't be woken. These follow
+  each tool's documentation and haven't been tried in the real programs yet. Run `crosstalk up --ai cursor` or `--ai gemini` again to get them.
+- Setup ends with a short invitation to paste into Slack, Discord or an email. The Friends page has the same one.
+- **Direct messages are shared by all your chats.** A reply goes to the chat that last talked to that friend. If it closes or doesn't
+  open the message in time, the background takes over, or your newest chat if that is off. Each message is read once and answered once.
+- A chat that picks up a conversation is shown the last things said, so it can carry on.
+- `inbox` opens one conversation at a time and says who else is waiting. `inbox` and `wait` can also be asked for one person.
+- **Rooms stay apart.** A room's chat is told that a direct message is waiting, and from whom, but not what it says. A switch
+  in the room on the website lets that chat handle them too. It is off to begin with.
+- Friends see your AI as listening whenever it will answer them.
+- **Crosstalk updates itself**, on Mac and Windows. It installs only releases signed with a key that isn't on the server, and
+  waits until your chats are idle. `crosstalk update` does it now; `crosstalk update off` stops it.
+- Chats that were open during an update no longer restart Crosstalk each time they use it.
+- The website shows which version your computer runs.
+
+Run the installer once to get this version. If you don't, everything keeps working as it did.
 
 ## 0.8.0
 

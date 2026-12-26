@@ -18,8 +18,33 @@ results. To approve each message instead, sign in at the website, open **Setting
 messages**. It applies to all your chats straight away, or when your computer next connects. Only you can change
 it there; your AI can't.
 
-With it off, Claude Code asks you before each message or file is sent. Other AI tools are told to ask you, but
-Crosstalk can't make them. Any deny or ask rules in your own Claude Code settings still come first.
+With it off, Claude Code and Antigravity ask you before each message or file is sent, and nothing is answered in the background. Codex, Cursor and Gemini CLI can't
+send after reading a friend's message until you have typed something. Any deny or ask rules in your own Claude Code settings still come first.
+
+## Answers in the background
+
+When [no chat is part of a conversation](commands.md#answers-with-no-chat-open), your AI answers without any of its tools, whatever your
+level. It sees that conversation only, so a friend can't get it to look at your files or do anything. It is told not to give out
+personal details, and a reply with an email address the friend didn't already mention isn't sent.
+
+## Limits for a project
+
+A team can keep limits with its code. Put a file called `.crosstalk.json` in the project and commit it:
+
+```json
+{ "level": "read", "share": false }
+```
+
+| Setting | What it does | Without it |
+|---|---|---|
+| `level` | the most a friend's message may lead to in this project: `chat`, `read`, `edit` or `full` | no extra limit |
+| `share` | `false` stops your AI sending files, changes or variable names from this project, even when you ask | `true` |
+
+- It can only make things stricter. Your own computer's level still applies, and so do those for the friend or the room.
+- It covers the folders below it too. If there are several, up to the top of the git repository, the strictest counts.
+- A file with a mistake in it counts as `chat` with sharing off, so a typo never loosens anything. `crosstalk safeguard` shows what applies.
+- A friend's message can't lead your AI to change this file at any level below `full`.
+- `share` covers Crosstalk's own tools. Your AI can still write what it has read in a message, so set `level` as well.
 
 ## Files and rooms
 
@@ -45,7 +70,10 @@ send direct messages, send files, make rooms or bring in new people. See
 - The friend's words stay in the conversation after you type again. Read what your AI says before telling it to go ahead.
 - At `edit`, a friend can change code or build scripts that you later run. At `full`, assume they can do what you can.
 - A text search across the whole project can show a friend's downloaded file without triggering the limit.
-- The safeguard is a Claude Code hook. Other AI clients can connect to `crosstalk mcp`, but get **no safeguard and no waking**: they must call `wait`.
+- The safeguard works through hooks in Claude Code, Codex, Antigravity, Cursor and Gemini CLI. Codex runs them only once you have trusted them (type `/hooks`).
+- The hooks for Cursor and Gemini CLI follow their documentation, but haven't been tried in the real programs yet. Don't rely on them for anything important.
+- In Codex and Antigravity, `read` and `edit` allow no more than `chat`, because Crosstalk can't tell what their file tools will touch.
+- Other AI tools can connect to `crosstalk mcp`, but get **no safeguard and no waking**: they must call `wait`.
 
 ## Rooms and friends
 

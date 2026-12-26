@@ -20,7 +20,8 @@ pub enum Asking {
     /// Anyone who types this person's exact name.
     #[default]
     Anyone,
-    /// Only people in one of their rooms, or with a friend in common.
+    /// Only people in one of their rooms, with a friend in common, or who work on the same repository when both
+    /// have looked for that.
     Known,
     Nobody,
 }
@@ -50,6 +51,16 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
             "BEGIN;
              ALTER TABLE settings ADD COLUMN requests TEXT NOT NULL DEFAULT 'anyone';
              ALTER TABLE settings ADD COLUMN vet INTEGER NOT NULL DEFAULT 0;
+             COMMIT;",
+        )?;
+    }
+    // Which AI answers in the background is '' for the first one that is connected.
+    if db.prepare("SELECT background FROM settings").is_err() {
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE settings ADD COLUMN background INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE settings ADD COLUMN answerer TEXT NOT NULL DEFAULT '';
+             ALTER TABLE settings ADD COLUMN per_hour INTEGER NOT NULL DEFAULT 20;
              COMMIT;",
         )?;
     }
@@ -138,7 +149,7 @@ fn withdraw(db: &Connection, who: &str, whom: &str) -> rusqlite::Result<usize> {
 }
 
 /// Whether `whom` takes requests from `who`.
-fn takes_requests(db: &Connection, whom: &str, who: &str) -> Result<bool> {
+pub fn takes_requests(db: &Connection, whom: &str, who: &str) -> Result<bool> {
     let known: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM users WHERE name=?1 UNION SELECT 1 FROM accounts WHERE name=?1)",
         [whom],
@@ -155,7 +166,7 @@ fn takes_requests(db: &Connection, whom: &str, who: &str) -> Result<bool> {
                  UNION SELECT 1 FROM contacts a JOIN contacts b ON a.b=b.b WHERE a.a=?1 AND b.a=?2)",
             [whom, who],
             |r| r.get(0),
-        )?,
+        )? || github::work_together(db, whom, who)?,
     })
 }
 

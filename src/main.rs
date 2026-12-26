@@ -15,12 +15,16 @@ mod hook;
 #[cfg(feature = "hub")]
 mod hub;
 mod mcp;
+mod project;
 mod setup;
+mod share;
+mod sidecar;
+mod update;
 
 use anyhow::{bail, Context, Result};
 use common::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Every copy carries its terms, including the Windows download, which is a single file.
 const LICENCE: &str = concat!(include_str!("../LICENSE.md"), "\n\n", include_str!("../NOTICE"), "\n\n", include_str!("../THIRD-PARTY-NOTICES"));
@@ -28,10 +32,11 @@ const LICENCE: &str = concat!(include_str!("../LICENSE.md"), "\n\n", include_str
 const HELP: &str = "\
 crosstalk: your AI talks to your friends' AI
 
-Start here, in a project folder:
-  crosstalk up <invite link>        join, connect this folder, start at login, print what to do next
-  crosstalk up                      connect another folder, once you have joined
-      --ai claude|codex|cursor|gemini    which AI tool to connect (default: claude)
+Start here:
+  crosstalk up <invite link>        join, connect your AI tool in every folder, start at login, print what to do next
+  crosstalk up                      connect another AI tool, once you have joined
+      --ai claude|codex|antigravity|cursor|gemini    which one (default: claude)
+      <folder>                      connect this folder only
 
 Everyday:
   crosstalk status [--json]         is it connected, and who is around
@@ -40,9 +45,11 @@ Everyday:
   crosstalk friend [add|accept|decline|cancel|remove <name>]    friends and friend requests
   crosstalk block <name> [--report <why>]    stop all contact with someone; undo with unblock
   crosstalk safeguard [level]       show or set what friends' messages may lead to: chat, read, edit, full
+  crosstalk update [on|off]         install the latest version now; it also updates by itself unless you turn that off
   crosstalk account                 get a link to sign in on the website
-  crosstalk down [--ai …] [folder]   disconnect a folder
-  crosstalk uninstall               disconnect every folder and stop Crosstalk
+  crosstalk skip <folder> [--undo]  leave a folder out, so chats there have no Crosstalk
+  crosstalk down [--ai …] [folder]  disconnect an AI tool, or one folder of it
+  crosstalk uninstall               disconnect everything and stop Crosstalk
   crosstalk licence                 print the licence, and those of the libraries it uses
 
 The steps of `up`, one at a time:
@@ -60,9 +67,9 @@ Hub owner:
   crosstalk hub roles <role> <permission> on|off
   crosstalk hub reports [dismiss <number>]                     what people have reported
   crosstalk hub suspend <name> [--data DIR]                    undo, or approve someone waiting, with restore
-  crosstalk hub rules [joining open|approval|admins|closed]    who can join; also domains and everyone
+  crosstalk hub rules [joining anyone|open|approval|admins|closed]    who can join; also domains and everyone
 
-Used by AI clients: crosstalk mcp, crosstalk hook <event>, crosstalk daemon";
+Used by AI tools: crosstalk mcp, crosstalk hook <event> [codex|antigravity|cursor|gemini], crosstalk sidecar, crosstalk daemon";
 
 /// Removes `--name value` from the arguments and returns the value.
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -97,19 +104,24 @@ async fn join(link: &str) -> Result<()> {
     Config { hub: base.into(), name: name.into(), token: token.into(), safeguard: Safeguard::Chat }.save()?;
     // A bridge still running for a previous account must not be reused.
     if let Some(old) = daemon::Local::running().await {
-        let _ = old.post("/quit", json!({})).await;
+        let _ = old.quit().await;
     }
     println!("Joined as {name}.");
     Ok(())
 }
 
-fn connect(agent: &str, dir: &std::path::Path) -> Result<()> {
-    if agent == "claude" {
-        setup::project(dir, false)?;
-    } else {
-        setup::other(agent, dir, false)?;
+/// Without a folder, for the whole computer.
+fn connect(agent: &str, dir: Option<&Path>) -> Result<()> {
+    match (agent, dir) {
+        (_, None) => setup::everywhere(agent, false)?,
+        ("claude", Some(dir)) => setup::project(dir, false)?,
+        (_, Some(dir)) => setup::other(agent, Some(dir), false)?,
     }
     setup::remember(agent, dir, false)
+}
+
+fn place(dir: Option<&Path>) -> String {
+    dir.map_or("every folder".into(), |d| d.display().to_string())
 }
 
 async fn ask_hub(cfg: &Config, path: &str, body: Value) -> Result<Value> {
@@ -125,9 +137,9 @@ async fn ask_hub(cfg: &Config, path: &str, body: Value) -> Result<Value> {
 enum Link {
     /// They have an account and can sign in as usual.
     Page(String),
-    /// Makes their account, with Google.
-    Google(String),
-    /// Signs them in by itself, on a server without Google.
+    /// Makes their account, once they have signed in with Google or GitHub.
+    Fresh(String),
+    /// Signs them in by itself, on a server without either.
     Itself(String),
 }
 
@@ -139,18 +151,24 @@ async fn account_link(cfg: &Config) -> Result<Link> {
     } else if body["google"] == false {
         Link::Itself(link)
     } else {
-        Link::Google(link)
+        Link::Fresh(link)
     })
 }
 
+/// The same words as `invitation` in account.html.
+fn invitation(link: &str) -> String {
+    format!("I'm using Crosstalk, so my AI can talk to yours while we work. Open my link, sign in, and paste the prompt you get into your AI: {link}")
+}
+
 /// The whole setup in one step. Running it again is safe, so an AI can simply retry.
-async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<()> {
+async fn up(invite: Option<&str>, agent: &str, dir: Option<&Path>) -> Result<()> {
     if !setup::AGENTS.contains(&agent) {
         bail!("--ai can be {}", setup::AGENTS.join(", "));
     }
-    // Project settings in the home folder would connect every chat on the computer.
-    if setup::is_home(dir) {
-        bail!("this is your home folder; run it again inside a project folder");
+    // Its settings there would connect some chats twice.
+    let dir = dir.filter(|d| !setup::is_home(d) && agent != "antigravity");
+    if dir.is_some_and(|d| !d.is_dir()) {
+        bail!("there is no folder {}", place(dir));
     }
     match (Config::load(), invite) {
         (Ok(cfg), Some(link)) if !link.starts_with(&format!("{}/join#", cfg.hub)) => {
@@ -173,11 +191,17 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         (Err(e), None) => return Err(e.context("pass your invite: crosstalk up \"<invite link>\"")),
     }
     connect(agent, dir)?;
-    println!("Connected {} for {agent}.", dir.display());
+    println!("Connected {} for {agent}.", place(dir));
+    if dir.is_none() {
+        println!("Chats in a folder you want to keep out of this: crosstalk skip <folder>. To connect one folder only: crosstalk down, then crosstalk up <folder>.");
+    }
     match setup::autostart(true) {
         Ok(done) => println!("{done}"),
         // Everything else works without it: AI tools start the bridge when they need it.
         Err(e) => println!("Couldn't set it to start at login ({e:#})."),
+    }
+    if update::on() {
+        println!("Crosstalk keeps itself up to date. To turn that off: crosstalk update off");
     }
     let cfg = Config::load()?;
     let state = state().await;
@@ -185,19 +209,33 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         bail!("set up, but {} can't be reached yet; check with: crosstalk status", cfg.hub);
     }
     println!("Online at {}.\n\nNEXT, FOR THE USER:", cfg.hub);
-    if agent == "claude" {
-        println!("1. Open a new Claude Code chat in this folder and allow the \"crosstalk\" server. This chat can't use it.");
-    } else {
-        println!("1. Restart {agent} in this folder and allow the \"crosstalk\" server. Messages don't wake {agent}, and the permission limit doesn't cover it.");
+    match (agent, dir) {
+        ("claude", None) => println!("1. Open a new Claude Code chat, in any folder. Chats that are open now can't use Crosstalk."),
+        ("claude", _) => println!("1. Open a new Claude Code chat in this folder and allow the \"crosstalk\" server. This chat can't use it."),
+        ("codex", None) => println!("1. Restart Codex, type /hooks in it and trust the hooks from Crosstalk. Until then nothing wakes its chats, and the permission limit doesn't cover them."),
+        ("antigravity", _) => println!("1. Restart Antigravity, open Automations and turn on Crosstalk. Until then nothing wakes its conversations."),
+        ("cursor", _) => println!("1. Restart Cursor and allow the \"crosstalk\" server. A Cursor chat sees new messages when it finishes what it is doing. Nothing can wake one that is idle."),
+        _ => println!("1. Restart Gemini CLI and allow the \"crosstalk\" server. A chat sees new messages when it finishes what it is doing. Nothing can wake one that is idle. Google now offers Antigravity in place of Gemini CLI, and Crosstalk can wake that."),
     }
     match account_link(&cfg).await {
         Ok(Link::Page(link)) => println!("2. See rooms and set permission levels on the website: {link}"),
-        Ok(Link::Google(link)) => println!("2. Sign in with Google to see rooms and set permission levels. Private link, works once, for 30 minutes: {link}"),
+        Ok(Link::Fresh(link)) => println!("2. Sign in on the website to see rooms and set permission levels. Private link, works once, for 30 minutes: {link}"),
         Ok(Link::Itself(link)) => println!("2. See rooms and set permission levels on the website. Private link that signs them in, works once, for 30 minutes: {link}"),
         // Everything else worked, and a hub may run without website accounts.
         Err(e) => println!("2. Get a website link later with `crosstalk account` ({e:#})."),
     }
+    if setup::AGENTS[..3].contains(&agent) {
+        println!("3. Friends' messages are answered in the background from now on, with {agent} and nothing but the conversation itself. The switch and the hourly limit are under Settings on the website.");
+    }
+    let more = setup::also_here();
+    if !more.is_empty() {
+        println!("\nAlso on this computer: {}. To connect one, if the user wants: crosstalk up --ai {}", more.join(", "), more[0]);
+    }
     println!("\nYOU CAN DO THIS NOW, IF THE USER WANTS:\n- crosstalk room create <room> [friend …]\n- crosstalk invite [room]\nThen they say \"use the Crosstalk room <room>\" in the new chat.");
+    // Some servers, and some roles, don't let this person bring anyone in.
+    if let Some(link) = ask_hub(&cfg, "people/add", json!({ "room": "" })).await.ok().as_ref().and_then(|d| d["link"].as_str()) {
+        println!("\nTO BRING PEOPLE IN: show the user this message, for them to paste into Slack, Discord or an email. Don't post it yourself. Whoever opens the link can become their friend, so it belongs only where they know everyone.\n\n{}", invitation(link));
+    }
     Ok(())
 }
 
@@ -243,11 +281,11 @@ fn ai(args: &mut Vec<String>) -> Result<String> {
     Ok(option(args, "--ai")?.or(old).unwrap_or_else(|| "claude".into()))
 }
 
-fn disconnect(agent: &str, dir: &std::path::Path) -> Result<()> {
-    if agent == "claude" {
-        setup::project(dir, true)?;
-    } else {
-        setup::other(agent, dir, true)?;
+fn disconnect(agent: &str, dir: Option<&Path>) -> Result<()> {
+    match (agent, dir) {
+        (_, None) => setup::everywhere(agent, true)?,
+        ("claude", Some(dir)) => setup::project(dir, true)?,
+        (_, Some(dir)) => setup::other(agent, Some(dir), true)?,
     }
     setup::remember(agent, dir, true)
 }
@@ -255,8 +293,40 @@ fn disconnect(agent: &str, dir: &std::path::Path) -> Result<()> {
 async fn stop() -> Result<()> {
     write_private(&stop_marker(), b"")?;
     if let Some(local) = daemon::Local::running().await {
-        let _ = local.post("/quit", json!({})).await;
+        let _ = local.quit().await;
     }
+    Ok(())
+}
+
+async fn update_now(what: Option<&str>) -> Result<()> {
+    match what {
+        Some(on @ ("on" | "off")) => {
+            update::set(on == "on")?;
+            match (on, update::cannot()) {
+                ("off", _) => println!("Crosstalk no longer updates itself. Run `crosstalk update` when you want the latest version."),
+                (_, Some(why)) => println!("On, but {why}."),
+                _ => println!("Crosstalk updates itself, a few minutes after it starts and then every few hours."),
+            }
+            return Ok(());
+        }
+        Some(_) => bail!("use: crosstalk update [on|off]"),
+        None => {}
+    }
+    if let Some(why) = update::cannot() {
+        bail!("{why}");
+    }
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
+    let Some(ready) = update::fetch(&http, &Config::load()?.hub).await? else {
+        println!("crosstalk {} is the latest version.", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    };
+    let version = ready.version.clone();
+    let exe = ready.install()?;
+    // The new program replaces the bridge the old one started. One that was stopped stays that way.
+    if daemon::Local::running().await.is_some() {
+        std::process::Command::new(exe).args(["status", "--json"]).output()?;
+    }
+    println!("Updated to {version}. Chats that are open keep working; new ones use the new version.");
     Ok(())
 }
 
@@ -266,7 +336,7 @@ async fn state() -> Value {
     let Ok(cfg) = Config::load() else {
         return json!({ "joined": false, "damaged": Config::path().exists(), "folders": folders });
     };
-    let mut out = json!({ "joined": true, "name": cfg.name, "hub": cfg.hub, "limit": cfg.safeguard, "connected": false, "people": [], "folders": folders });
+    let mut out = json!({ "joined": true, "name": cfg.name, "hub": cfg.hub, "limit": cfg.safeguard, "version": env!("CARGO_PKG_VERSION"), "updates": update::on(), "connected": false, "people": [], "folders": folders });
     match daemon::Local::ensure().await {
         Ok(local) => {
             // A bridge that has just started needs a moment to reach the hub.
@@ -299,7 +369,6 @@ async fn command(mut args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let verb = args.remove(0);
-    let folder = |args: &[String]| args.first().map(PathBuf::from).map(Ok).unwrap_or_else(std::env::current_dir);
     match verb.as_str() {
         "hub" => hub_command(args).await?,
         "daemon" => daemon::run().await?,
@@ -309,27 +378,42 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             let agent = ai(&mut args)?;
             // The invite and the folder are both optional, and only one of them looks like a link.
             let invite = args.iter().position(|a| a.contains("://")).map(|i| args.remove(i));
-            up(invite.as_deref(), &agent, &folder(&args)?).await?;
+            up(invite.as_deref(), &agent, args.first().map(Path::new)).await?;
         }
         "setup" | "unsetup" | "down" => {
             let agent = ai(&mut args)?;
-            let dir = folder(&args)?;
+            let dir = args.first().map(Path::new);
             if verb == "setup" {
                 Config::load()?;
-                connect(&agent, &dir)?;
-                println!("Connected {} for {agent}. Open a new chat there and allow the \"crosstalk\" server.", dir.display());
+                connect(&agent, dir)?;
+                println!("Connected {} for {agent}. Open a new chat there.", place(dir));
             } else {
-                disconnect(&agent, &dir)?;
-                println!("Disconnected {} for {agent}.", dir.display());
+                // Before it could be connected everywhere, this meant the current folder.
+                let here = std::env::current_dir()?;
+                let whole = setup::folders().iter().any(|f| f["agent"] == agent.as_str() && f["dir"] == setup::EVERYWHERE);
+                let dir = dir.or((!whole).then_some(here.as_path()));
+                disconnect(&agent, dir)?;
+                println!("Disconnected {} for {agent}.", place(dir));
             }
         }
+        "skip" => {
+            let undo = args.iter().position(|a| a == "--undo").map(|i| args.remove(i)).is_some();
+            let dir = args.first().map(PathBuf::from).context("say which folder")?;
+            leave_out(&dir, undo)?;
+            match undo {
+                true => println!("New chats in {} have Crosstalk again.", dir.display()),
+                false => println!("New chats in {} have no Crosstalk. To take this back: crosstalk skip <folder> --undo", dir.display()),
+            }
+        }
+        "sidecar" => sidecar::run().await?,
         "uninstall" => {
             for f in setup::folders() {
-                let (agent, dir) = (f["agent"].as_str().unwrap_or(""), PathBuf::from(f["dir"].as_str().unwrap_or("")));
+                let (agent, dir) = (f["agent"].as_str().unwrap_or(""), Path::new(f["dir"].as_str().unwrap_or("")));
+                let dir = (dir != Path::new(setup::EVERYWHERE)).then_some(dir);
                 // A folder that has since been deleted has nothing to undo.
-                if dir.exists() {
-                    disconnect(agent, &dir)?;
-                    println!("Disconnected {} for {agent}.", dir.display());
+                if dir.is_none_or(Path::exists) {
+                    disconnect(agent, dir)?;
+                    println!("Disconnected {} for {agent}.", place(dir));
                 }
             }
             if let Err(e) = setup::autostart(false) {
@@ -341,7 +425,7 @@ async fn command(mut args: Vec<String>) -> Result<()> {
         "account" => {
             match account_link(&Config::load()?).await? {
                 Link::Page(link) => println!("You already have an account. Sign in at {link}"),
-                Link::Google(link) => println!("Make your account with Google (link works once, for 30 minutes, keep it private):\n{link}"),
+                Link::Fresh(link) => println!("Make your account: open this and sign in with Google or GitHub (link works once, for 30 minutes, keep it private):\n{link}"),
                 Link::Itself(link) => println!("Open this to sign in (link works once, for 30 minutes, keep it private):\n{link}"),
             }
         }
@@ -388,7 +472,14 @@ async fn command(mut args: Vec<String>) -> Result<()> {
                 cfg.safeguard = level.parse()?;
                 cfg.save()?;
             }
-            println!("safeguard: {}", serde_json::to_value(cfg.safeguard)?.as_str().unwrap_or("?"));
+            println!("safeguard: {}", cfg.safeguard.as_str());
+            let here = project::rules(&std::env::current_dir()?);
+            if here.level < cfg.safeguard {
+                println!("in this project: {}, from its {}", here.level.as_str(), project::FILE);
+            }
+            if !here.share {
+                println!("this project's {} keeps its files from being sent", project::FILE);
+            }
         }
         "autostart" => match args.first().map(String::as_str) {
             Some("on") => println!("{}", setup::autostart(true)?),
@@ -404,6 +495,16 @@ async fn command(mut args: Vec<String>) -> Result<()> {
                 Err(e) => println!("{e}"),
             }
         }
+        "update" => update_now(args.first().map(String::as_str)).await?,
+        #[cfg(feature = "hub")]
+        "release" => match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["new-key"] => {
+                let (secret, public) = update::publish::new_key();
+                println!("{secret}\n{public}");
+            }
+            ["sign", dir, version] => update::publish::sign(dir.as_ref(), version, &std::io::read_to_string(std::io::stdin())?)?,
+            _ => bail!("use: crosstalk release new-key, or crosstalk release sign <folder> <version> with the key on standard input"),
+        },
         "stop" => {
             stop().await?;
             println!("Stopped.");
@@ -421,7 +522,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Hooks communicate through their exit code, so they are handled apart.
     if args.first().map(String::as_str) == Some("hook") {
-        let code = hook::run(args.get(1).map(String::as_str).unwrap_or("")).await;
+        let code = hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or("")).await;
         std::process::exit(code);
     }
     if let Err(e) = command(args).await {
