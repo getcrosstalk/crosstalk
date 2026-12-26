@@ -31,7 +31,7 @@ one SQLite file, and shared files are in a folder next to it.
 - a 64-bit Linux server with systemd
 - Rust and a C compiler, to build it
 - a domain name, and a way to give it HTTPS, such as a Cloudflare Tunnel
-- a Google sign-in client, if you want the website's accounts and rooms
+- a Google sign-in client, if you want people to sign up by themselves (without one, you add each person)
 
 The service is limited to 300 MB of memory, and shared files to 2 GB of disk.
 
@@ -72,6 +72,10 @@ Put them in `/etc/crosstalk/hub.env`, one `NAME=value` on each line, then run
 For the Google client ID, create an OAuth client of type "Web application" in the Google Cloud console and add your
 address as an authorised JavaScript origin. Crosstalk doesn't use a client secret.
 
+Without Google sign-in, the website still works. Each person signs in with a private link that `crosstalk account`
+prints on their computer, and an admin adds new people by name. Anyone who can run commands on that computer, its AI
+included, can sign in the same way, so use Google sign-in if that matters to you.
+
 ## 4. Add the downloads
 
 The install page serves the programs from `/usr/local/share/crosstalk`. On a Mac with Rust and mingw-w64, run
@@ -85,12 +89,53 @@ deploy/hub-admin.sh invite ann --url https://crosstalk.example.com
 deploy/hub-admin.sh invite sam --url https://crosstalk.example.com
 ```
 
-The first line makes you the owner on the website, using your own name and Google email. Then invite yourself and
-your friends. Each invite works once and expires after 7 days, so send it privately. To remove someone, run
-`deploy/hub-admin.sh revoke sam`. Removing them on the website instead also stops that Google account signing up again.
+The first line makes you the owner on the website, using your own name and Google email. Without Google sign-in,
+leave it out, join with your invite, then run `deploy/hub-admin.sh role ann owner`. Each invite works once and expires
+after 7 days, so send it privately.
 
-People invited this way can see everyone already on the server. After that, everyone has an invite link of their
-own to share, and the people who sign up with it meet only them. That needs Google sign-in. Reports of misuse appear on the owner's website page.
+People invited with this command can see everyone already on the server. With Google sign-in, everyone then has an invite link of
+their own to share, and the people who sign up with it meet only them.
+
+## 6. Decide who can do what
+
+The owner and admins have a **Server** page on the website.
+
+| Role | Can |
+|---|---|
+| Member | use the server, run the rooms they made, and manage their own account and friends |
+| Admin | also approve, add, suspend and remove members, deal with reports, and see who is here |
+| Owner | also change roles and the server's rules, and suspend or remove admins |
+
+A server can have several owners, and always keeps at least one. Admins can't change the owner or each other. Every
+change is listed on the Server page with who made it. Admins see emails, but the website shows nobody other people's messages.
+
+The owner sets the rules there too:
+
+| Rule | Choices | At first |
+|---|---|---|
+| Who can join | anyone with a member's link; the same, once an admin approves; only through an admin's link; nobody | anyone with a member's link |
+| Allowed email domains | such as `example.com`, for a company server | any |
+| Who can make rooms | everyone, admins or owners | everyone |
+| Who is connected | friends and people in the same room, or everyone on the server | friends and room-mates |
+
+An invite an admin makes for one person works whatever the rules say.
+
+**Suspending** someone shuts them out at once and keeps their account, rooms and messages. **Removing** them takes them
+off the server, closes the rooms they made and stops that Google account signing up again. Messages they sent elsewhere stay.
+
+The same from the server's command line:
+
+```sh
+deploy/hub-admin.sh people                      # everyone, with role and state
+deploy/hub-admin.sh role sam admin              # or member, or owner
+deploy/hub-admin.sh suspend sam                 # undo with: restore sam
+deploy/hub-admin.sh revoke sam                  # remove; they can be invited again
+deploy/hub-admin.sh rules                       # show the rules
+deploy/hub-admin.sh rules joining approval      # open, approval, admins or closed
+deploy/hub-admin.sh rules domains example.com   # or any
+deploy/hub-admin.sh rules rooms admin           # member, admin or owner
+deploy/hub-admin.sh rules everyone on           # or off
+```
 
 ## Licence
 

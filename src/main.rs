@@ -37,6 +37,7 @@ Everyday:
   crosstalk status [--json]         is it connected, and who is around
   crosstalk invite [room] [--new]   your invite link, or one that leads to a room; --new replaces it
   crosstalk room create <room> [name …]    also: add, remove, leave, close
+  crosstalk friend [add|accept|decline|cancel|remove <name>]    friends and friend requests
   crosstalk block <name> [--report <why>]    stop all contact with someone; undo with unblock
   crosstalk safeguard [level]       show or set what friends' messages may lead to: chat, read, edit, full
   crosstalk account                 get a link to sign in on the website
@@ -53,6 +54,10 @@ Hub owner:
   crosstalk hub invite <name> --url https://hub.example.com [--data DIR]
   crosstalk hub revoke <name> [--data DIR]
   crosstalk hub link <name> <google-email> [owner] [--data DIR]
+  crosstalk hub people [--data DIR]                            everyone here, with their role and state
+  crosstalk hub role <name> member|admin|owner [--data DIR]
+  crosstalk hub suspend <name> [--data DIR]                    undo, or approve someone waiting, with restore
+  crosstalk hub rules [joining open|approval|admins|closed]    who can join; also domains, rooms and everyone
 
 Used by AI clients: crosstalk mcp, crosstalk hook <event>, crosstalk daemon";
 
@@ -114,10 +119,25 @@ async fn ask_hub(cfg: &Config, path: &str, body: Value) -> Result<Value> {
     Ok(body)
 }
 
-/// Returns the website link, and whether this person already has an account.
-async fn account_link(cfg: &Config) -> Result<(String, bool)> {
+enum Link {
+    /// They have an account and can sign in as usual.
+    Page(String),
+    /// Makes their account, with Google.
+    Google(String),
+    /// Signs them in by itself, on a server without Google.
+    Itself(String),
+}
+
+async fn account_link(cfg: &Config) -> Result<Link> {
     let body = ask_hub(cfg, "account-link", json!({})).await?;
-    Ok((body["link"].as_str().context("no link from hub")?.into(), body["account"] == true))
+    let link = body["link"].as_str().context("no link from hub")?.to_string();
+    Ok(if body["account"] == true {
+        Link::Page(link)
+    } else if body["google"] == false {
+        Link::Itself(link)
+    } else {
+        Link::Google(link)
+    })
 }
 
 /// The whole setup in one step. Running it again is safe, so an AI can simply retry.
@@ -138,7 +158,11 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
             // A friend's invite still connects the two of them. A used one, from a retry, changes nothing.
             if let Some((_, code)) = link.and_then(|l| l.split_once("/join#")) {
                 if let Ok(done) = ask_hub(&cfg, "people/accept", json!({ "code": code })).await {
-                    println!("You and {} can now reach each other.", done["contact"].as_str().unwrap_or("your friend"));
+                    let friend = done["contact"].as_str().unwrap_or("your friend");
+                    match done["waiting"] == true {
+                        true => println!("{friend} has been asked to accept you as a friend."),
+                        false => println!("You and {friend} can now reach each other."),
+                    }
                 }
             }
         }
@@ -164,8 +188,9 @@ async fn up(invite: Option<&str>, agent: &str, dir: &std::path::Path) -> Result<
         println!("1. Restart {agent} in this folder and allow the \"crosstalk\" server. Messages don't wake {agent}, and the permission limit doesn't cover it.");
     }
     match account_link(&cfg).await {
-        Ok((link, true)) => println!("2. See rooms and set permission levels on the website: {link}"),
-        Ok((link, false)) => println!("2. Sign in with Google to see rooms and set permission levels. Private link, works once, for 30 minutes: {link}"),
+        Ok(Link::Page(link)) => println!("2. See rooms and set permission levels on the website: {link}"),
+        Ok(Link::Google(link)) => println!("2. Sign in with Google to see rooms and set permission levels. Private link, works once, for 30 minutes: {link}"),
+        Ok(Link::Itself(link)) => println!("2. See rooms and set permission levels on the website. Private link that signs them in, works once, for 30 minutes: {link}"),
         // Everything else worked, and a hub may run without website accounts.
         Err(e) => println!("2. Get a website link later with `crosstalk account` ({e:#})."),
     }
@@ -186,6 +211,12 @@ async fn hub_command(mut args: Vec<String>) -> Result<()> {
         }
         ["link", name, email] => hub::link(&data, name, email, false)?,
         ["link", name, email, "owner"] => hub::link(&data, name, email, true)?,
+        ["people"] => println!("{}", hub::list(&data)?),
+        ["role", name, role] => hub::role(&data, name, role)?,
+        ["suspend", name] => hub::suspend(&data, name, true)?,
+        ["restore" | "approve", name] => hub::suspend(&data, name, false)?,
+        ["rules"] => println!("{}", hub::rules(&data, None)?),
+        ["rules", what, to] => println!("{}", hub::rules(&data, Some((what, to)))?),
         ["revoke", name] => println!("{}", if hub::revoke(&data, name)? { "Revoked." } else { "No such person." }),
         _ => bail!("{HELP}"),
     }
@@ -299,11 +330,25 @@ async fn command(mut args: Vec<String>) -> Result<()> {
             println!("Crosstalk is off. To finish, delete {} and {}.", std::env::current_exe()?.display(), home().display());
         }
         "account" => {
-            let (link, exists) = account_link(&Config::load()?).await?;
-            if exists {
-                println!("You already have an account. Sign in at {link}");
-            } else {
-                println!("Make your account with Google (link works once, for 30 minutes, keep it private):\n{link}");
+            match account_link(&Config::load()?).await? {
+                Link::Page(link) => println!("You already have an account. Sign in at {link}"),
+                Link::Google(link) => println!("Make your account with Google (link works once, for 30 minutes, keep it private):\n{link}"),
+                Link::Itself(link) => println!("Open this to sign in (link works once, for 30 minutes, keep it private):\n{link}"),
+            }
+        }
+        "friend" | "friends" => {
+            let cfg = Config::load()?;
+            match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [] | ["list"] => {
+                    let res = reqwest::Client::new().get(format!("{}/api/friends", cfg.hub)).bearer_auth(&cfg.token).send().await?;
+                    println!("{}", serde_json::to_string_pretty(&res.json::<Value>().await?)?);
+                }
+                [action, name] => {
+                    let what = mcp::friend_path(action)?;
+                    let done = ask_hub(&cfg, what, json!({ "name": name })).await?;
+                    println!("{}", mcp::friend_done(action, name, &done));
+                }
+                _ => bail!("use: crosstalk friend [add|accept|decline|cancel|remove <name>]"),
             }
         }
         "room" => {

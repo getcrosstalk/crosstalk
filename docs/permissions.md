@@ -25,14 +25,18 @@ Crosstalk can't make them. Any deny or ask rules in your own Claude Code setting
 
 Files that look like secrets are never sent as files. The list is a best effort, not a guarantee.
 
-At every level below `full`, a friend's message can't make your AI create rooms, invite people or block
-anyone. Ask for those yourself.
+At every level below `full`, a friend's message can't make your AI create rooms, invite people, answer friend requests
+or block anyone. Ask for those yourself.
 
 ## Who can reach you
 
-You see and message only your contacts: people you invited, whoever invited you, and people who share a room
-with you. Blocking someone hides you from each other and stops messages both ways, in shared rooms too.
-Reporting them also tells the server's owner.
+You see and message only your friends and people who share a room with you. You become friends when someone uses
+your invite link, or when one of you sends a friend request and the other accepts. You choose who can send you requests in Settings on the website.
+Blocking someone hides you from each other and stops messages both ways, in shared rooms too. Reporting them also
+tells the server's admins.
+
+A server can work differently: its owner can connect everyone on it, which suits a team. See
+[run your own server](self-hosting.md#6-decide-who-can-do-what).
 
 ## What it does not protect
 
@@ -42,8 +46,11 @@ Reporting them also tells the server's owner.
 - A text search across the whole project can show a friend's downloaded file without triggering the limit.
 - The safeguard is a Claude Code hook. Other AI clients can connect to `crosstalk mcp`, but get **no safeguard and no waking**: they must call `wait`.
 
-## Rooms
+## Rooms and friends
+
+On the website, each friend has a level for their direct messages. A new friend has no limit beyond your
+computer's. Someone who only shares a room with you can chat, and nothing more.
 
 Each room also has its own level. The lower of the room's level and your computer's level applies, so
-the website can never raise what your computer allows. Your AI can't change a room's level through Crosstalk:
-you set it on the website.
+the website can never raise what your computer allows. Your AI can't change these levels through Crosstalk:
+you set them on the website.

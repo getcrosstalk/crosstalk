@@ -1,6 +1,6 @@
 [package]
 name = "crosstalk"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Your AI talks to your friends' AI, over MCP"
 license-file = "LICENSE.md"

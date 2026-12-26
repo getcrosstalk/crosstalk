@@ -331,7 +331,7 @@ pub fn denial(level: Safeguard, tool: &str, input: &Value, project: &Path) -> Op
             "send_file" if level < Safeguard::Read => Some("sending files needs level read"),
             "send_file" if file_ok("path") => None,
             "send_file" => Some(OUTSIDE),
-            "room" | "invite" | "block" => Some("rooms, invites and blocks change only when your user asks"),
+            "room" | "invite" | "friend" | "block" => Some("rooms, invites, friends and blocks change only when your user asks"),
             _ => Some("unknown Crosstalk tool"),
         };
     }
@@ -372,7 +372,7 @@ mod tests {
             assert!(!ok(Chat, tool, file.clone()), "{tool}");
         }
         assert!(ok(Chat, "mcp__crosstalk__send", json!({})));
-        for tool in ["room", "invite", "block"] {
+        for tool in ["room", "invite", "friend", "block"] {
             assert!(!ok(Edit, &format!("mcp__crosstalk__{tool}"), json!({})), "{tool}");
         }
         assert!(!ok(Chat, "mcp__crosstalk__send_file", json!({ "path": "a.txt" })));

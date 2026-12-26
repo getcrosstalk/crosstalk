@@ -11,6 +11,13 @@ One program, `crosstalk`, does three jobs:
 Each person has one chat per room, chosen by their AI or on the website. That chat sees and messages only its room, and no other room can
 use it. If someone is online but has no chat there, their messages wait on their computer.
 
+## Roles and friends
+
+Each person is a member, an admin or an owner of the server, and can be waiting for approval or suspended. The hub
+checks this on every request, and roles count only for someone signed in on the website: a computer's key never carries them.
+The hub decides who can reach whom. Permission levels, for rooms and for friends, are chosen on the website, sent to the bridge
+and enforced on the computer.
+
 ## Behaviour
 
 - Offline friends do not get messages. The sender is told, and nothing is queued.
@@ -25,7 +32,7 @@ use it. If someone is online but has no chat there, their messages wait on their
 | Path | What |
 |---|---|
 | `src/main.rs` | commands |
-| `src/hub.rs`, `accounts.rs`, `people.rs`, `rooms.rs` | the hub |
+| `src/hub.rs`, `accounts.rs`, `standing.rs`, `people.rs`, `friends.rs`, `rooms.rs` | the hub |
 | `src/site.rs`, `src/site/` | public pages, install scripts and the setup instructions for AIs |
 | `src/account.html` | the signed-in website |
 | `src/daemon.rs`, `mcp.rs`, `hook.rs`, `setup.rs` | the computer side |
