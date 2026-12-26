@@ -1,27 +1,91 @@
 // Copyright 2026 Crosstalk (https://getcrosstalk.app)
 // Licensed under the PolyForm Shield License 1.0.0. See LICENSE.md and NOTICE.
 
-//! Who may do what on this server: roles, the server's rules, people waiting
-//! for approval or suspended, and a log of what admins changed.
+//! Who may do what on this server: roles and their permissions, the server's rules,
+//! people waiting for approval or suspended, and a log of what was changed.
 
 use super::accounts::signed_in;
 use super::*;
 use axum::extract::State as Extract;
 use serde::Serialize;
+use std::collections::BTreeSet;
 
+/// One thing a role can allow. From `Add` on they are about running the server.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "lowercase")]
-pub enum Role {
-    Member,
-    Admin,
-    Owner,
+pub enum Can {
+    /// Make rooms.
+    Rooms,
+    /// Bring in new people with their own link.
+    Invite,
+    /// Send direct messages, outside rooms.
+    Direct,
+    /// Send files.
+    Files,
+    /// Add people by name, and approve those who are waiting.
+    Add,
+    Suspend,
+    Remove,
+    Reports,
+    Rules,
+    /// Give people a role that can do less than their own.
+    Roles,
+}
+
+const EVERYDAY: [Can; 4] = [Can::Rooms, Can::Invite, Can::Direct, Can::Files];
+const STAFF: [Can; 6] = [Can::Add, Can::Suspend, Can::Remove, Can::Reports, Can::Rules, Can::Roles];
+
+pub const OWNER: &str = "owner";
+pub const MEMBER: &str = "member";
+const ADMIN: &str = "admin";
+const MOST_ROLES: i64 = 20;
+
+/// A role is known by its name. Owner is built in, can do everything and never changes.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Role {
+    pub name: String,
+    pub can: BTreeSet<Can>,
+}
+
+impl Role {
+    fn owner() -> Self {
+        Role { name: OWNER.into(), can: EVERYDAY.into_iter().chain(STAFF).collect() }
+    }
+
+    pub fn is_owner(&self) -> bool {
+        self.name == OWNER
+    }
+
+    pub fn may(&self, what: Can) -> bool {
+        self.can.contains(&what)
+    }
+
+    pub fn everyday(&self) -> Vec<Can> {
+        self.can.iter().copied().filter(|c| *c < Can::Add).collect()
+    }
+
+    fn staff(&self) -> BTreeSet<Can> {
+        self.can.iter().copied().filter(|c| *c >= Can::Add).collect()
+    }
+
+    /// Whether it has any part in running the server.
+    pub fn runs(&self) -> bool {
+        !self.staff().is_empty()
+    }
+
+    /// Whether this role can do everything the other can to run the server, and more. Only then
+    /// may someone act on the other's holders or hand it out, so nobody can touch an equal.
+    fn above(&self, other: &Role) -> bool {
+        let (mine, theirs) = (self.staff(), other.staff());
+        !other.is_owner() && (self.is_owner() || theirs.is_subset(&mine) && theirs != mine)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Ok,
-    /// Signed up, but an admin has to approve them.
+    /// Signed up, but someone who can add people has to approve them.
     Waiting,
     Suspended,
 }
@@ -29,11 +93,11 @@ pub enum State {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Joining {
-    /// Anyone with any member's link.
+    /// Anyone with the link of someone whose role can bring people in.
     Open,
-    /// The same, but an admin approves each person. An admin's own link needs no approval.
+    /// The same, but someone who can add people approves each. Their own links need no approval.
     Approval,
-    /// Only admins' links work.
+    /// Only the links of those who can add people work.
     Admins,
     Closed,
 }
@@ -44,15 +108,13 @@ pub struct Rules {
     pub joining: Joining,
     /// Google accounts allowed to sign up, by the end of their email. Empty allows any.
     pub domains: Vec<String>,
-    /// The lowest role that can make rooms.
-    pub rooms: Role,
     /// Everyone is everyone's friend, for a team.
     pub everyone: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { joining: Joining::Open, domains: vec![], rooms: Role::Member, everyone: false }
+        Rules { joining: Joining::Open, domains: vec![], everyone: false }
     }
 }
 
@@ -71,31 +133,135 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, who TEXT NOT NULL,
              what TEXT NOT NULL, about TEXT NOT NULL);",
-    )
+    )?;
+    if db.prepare("SELECT can FROM roles").is_err() {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("CREATE TABLE roles(name TEXT PRIMARY KEY COLLATE NOCASE, can TEXT NOT NULL);")?;
+        let mut member: BTreeSet<Can> = EVERYDAY.into();
+        let mut admin: BTreeSet<Can> = EVERYDAY.into_iter().chain([Can::Add, Can::Suspend, Can::Remove, Can::Reports]).collect();
+        // Who can make rooms was a rule before roles had permissions. Damaged rules stay as they
+        // are, and are refused when read.
+        let body: Option<String> = tx.query_row("SELECT body FROM rules WHERE id=1", [], |r| r.get(0)).optional()?;
+        if let Some(Ok(Value::Object(mut rules))) = body.map(|b| serde_json::from_str(&b)) {
+            let lowest = rules.remove("rooms");
+            if lowest.as_ref().is_some_and(|r| r != MEMBER) {
+                member.remove(&Can::Rooms);
+            }
+            if lowest.is_some_and(|r| r == OWNER) {
+                admin.remove(&Can::Rooms);
+            }
+            tx.execute("UPDATE rules SET body=?1 WHERE id=1", [Value::Object(rules).to_string()])?;
+        }
+        for (name, can) in [(MEMBER, member), (ADMIN, admin)] {
+            tx.execute("INSERT INTO roles(name,can) VALUES(?1,?2)", params![name, json!(can).to_string()])?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn role_from(name: String, can: String) -> Result<Role> {
+    let can = serde_json::from_str(&can).with_context(|| format!("the role {name:?} is damaged"))?;
+    Ok(Role { name, can })
+}
+
+pub fn role_named(db: &Connection, name: &str) -> Result<Option<Role>> {
+    if name == OWNER {
+        return Ok(Some(Role::owner()));
+    }
+    let row: Option<(String, String)> =
+        db.query_row("SELECT name,can FROM roles WHERE name=?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(name, can)| role_from(name, can)).transpose()
+}
+
+/// Every role, from the owner down to members, with how many people have each.
+pub fn roles(db: &Connection) -> Result<Vec<(Role, i64)>> {
+    let rows: Vec<(String, String)> = db
+        .prepare("SELECT name,can FROM roles ORDER BY name='admin' DESC, name='member', name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = vec![Role::owner()];
+    for (name, can) in rows {
+        all.push(role_from(name, can)?);
+    }
+    let people = people(db)?;
+    Ok(all.into_iter().map(|r| {
+        let n = people.iter().filter(|p| p["role"] == r.name.as_str()).count() as i64;
+        (r, n)
+    }).collect())
+}
+
+fn valid_role_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 24 && name.trim() == name && name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
+}
+
+/// Makes a role, or changes what one can do.
+pub fn define(db: &Connection, name: &str, can: BTreeSet<Can>, new: bool) -> Result<()> {
+    // Names ignore capitals, so what follows goes by the stored one.
+    let old = role_named(db, name)?.map(|r| r.name);
+    if name.eq_ignore_ascii_case(OWNER) {
+        bail!("an owner can always do everything");
+    }
+    if new {
+        if !valid_role_name(name) {
+            bail!("role names are 1-24 letters, numbers, spaces or -");
+        }
+        if old.is_some() {
+            bail!("there is already a role called {name}");
+        }
+        if db.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get::<_, i64>(0))? >= MOST_ROLES {
+            bail!("{MOST_ROLES} roles at most; delete one first");
+        }
+    } else if old.is_none() {
+        bail!("there is no role called {name}");
+    }
+    let name = old.as_deref().unwrap_or(name);
+    if name == MEMBER && can.iter().any(|c| *c >= Can::Add) {
+        bail!("everyone new is a member, so make a separate role for running the server");
+    }
+    db.execute(
+        "INSERT INTO roles(name,can) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET can=excluded.can",
+        params![name, json!(can).to_string()],
+    )?;
+    Ok(())
+}
+
+/// Whoever has it becomes a member.
+pub fn delete_role(db: &Connection, name: &str) -> Result<()> {
+    if [OWNER, ADMIN, MEMBER].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        bail!("that role is built in");
+    }
+    if db.execute("DELETE FROM roles WHERE name=?1", [name])? == 0 {
+        bail!("there is no role called {name}");
+    }
+    db.execute("UPDATE standing SET role=?2 WHERE role=?1 COLLATE NOCASE", [name, MEMBER])?;
+    Ok(())
 }
 
 /// Stored words are only ever written by this program, so an unknown one is damage, not a default.
-fn word<T: serde::de::DeserializeOwned>(s: String) -> Result<T> {
+pub fn word<T: serde::de::DeserializeOwned>(s: String) -> Result<T> {
     serde_json::from_value(Value::String(s.clone())).with_context(|| format!("the database holds an unknown value, {s:?}"))
 }
 
-fn text<T: Serialize>(v: T) -> String {
+pub fn text<T: Serialize>(v: T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 pub fn of(db: &Connection, name: &str) -> Result<(Role, State)> {
     let row: Option<(String, String)> =
         db.query_row("SELECT role,state FROM standing WHERE name=?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    Ok(match row {
-        Some((role, state)) => (word(role)?, word(state)?),
-        None => (Role::Member, State::Ok),
-    })
+    let (role, state) = match row {
+        Some((role, state)) => (role, word(state)?),
+        None => (MEMBER.into(), State::Ok),
+    };
+    let role = role_named(db, &role)?.with_context(|| format!("{name} has an unknown role, {role:?}"))?;
+    Ok((role, state))
 }
 
-pub fn set_role(db: &Connection, name: &str, role: Role) -> rusqlite::Result<()> {
+pub fn set_role(db: &Connection, name: &str, role: &str) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO standing(name,role) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET role=excluded.role",
-        params![name, text(role)],
+        params![name, role],
     )?;
     Ok(())
 }
@@ -105,6 +271,9 @@ pub fn set_state(db: &Connection, name: &str, state: State) -> rusqlite::Result<
         "INSERT INTO standing(name,state) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET state=excluded.state",
         params![name, text(state)],
     )?;
+    if state != State::Ok {
+        waiting::forget(db, name)?;
+    }
     Ok(())
 }
 
@@ -157,26 +326,28 @@ pub fn set_rules(db: &Connection, mut rules: Rules) -> Result<()> {
 /// Whether someone new may sign up with `inviter`'s link, and whether they then wait for approval.
 pub fn admission(db: &Connection, inviter: &str, email: &str) -> Result<State, Fail> {
     let rules = rules(db)?;
-    let by_admin = of(db, inviter)?.0 >= Role::Admin;
+    let role = of(db, inviter)?.0;
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
     if !rules.domains.is_empty() && !rules.domains.contains(&domain) {
         return Err(fail(StatusCode::FORBIDDEN, "this server only takes certain email addresses, and this one isn't among them"));
     }
-    match rules.joining {
-        Joining::Open => Ok(State::Ok),
-        Joining::Approval if by_admin => Ok(State::Ok),
-        Joining::Approval => Ok(State::Waiting),
-        Joining::Admins if by_admin => Ok(State::Ok),
-        Joining::Admins => Err(fail(StatusCode::FORBIDDEN, "new people need a link from one of this server's admins")),
-        Joining::Closed => Err(fail(StatusCode::FORBIDDEN, "this server isn't taking new people at the moment")),
+    if !can_bring(db, &role)? {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            match rules.joining {
+                Joining::Closed => "this server isn't taking new people at the moment",
+                _ => "new people need a link from someone who can add people to this server",
+            },
+        ));
     }
+    Ok(if rules.joining == Joining::Approval && !role.may(Can::Add) { State::Waiting } else { State::Ok })
 }
 
 /// Whether new people can sign up through this person's link at all.
-pub fn can_bring(db: &Connection, role: Role) -> Result<bool> {
+pub fn can_bring(db: &Connection, role: &Role) -> Result<bool> {
     Ok(match rules(db)?.joining {
-        Joining::Open | Joining::Approval => true,
-        Joining::Admins => role >= Role::Admin,
+        Joining::Open | Joining::Approval => role.may(Can::Invite) || role.may(Can::Add),
+        Joining::Admins => role.may(Can::Add),
         Joining::Closed => false,
     })
 }
@@ -221,21 +392,37 @@ pub fn people(db: &Connection) -> Result<Vec<Value>> {
 pub fn is_last_owner(db: &Connection, name: &str) -> Result<bool> {
     let others: i64 =
         db.query_row("SELECT COUNT(*) FROM standing WHERE role='owner' AND state='ok' AND name<>?1", [name], |r| r.get(0))?;
-    Ok(of(db, name)?.0 == Role::Owner && others == 0)
+    Ok(of(db, name)?.0.is_owner() && others == 0)
 }
 
-/// The signed-in person, if their role is at least this.
-pub fn at_least(hub: &Hub, headers: &HeaderMap, role: Role) -> Result<accounts::Me, Fail> {
-    let me = signed_in(hub, headers)?;
-    if me.role < role {
-        let who = if role == Role::Owner { "the server's owner" } else { "an admin of this server" };
-        return Err(fail(StatusCode::FORBIDDEN, format!("only {who} can do that")));
+/// The signed-in person, if they have a part in running this server from the website.
+fn staff(hub: &Hub, headers: &HeaderMap) -> Result<accounts::Me, Fail> {
+    if hub.hosted {
+        return Err(fail(StatusCode::NOT_FOUND, "this server is run from its command line"));
     }
+    let me = signed_in(hub, headers)?;
+    if !me.role.runs() {
+        return Err(fail(StatusCode::FORBIDDEN, "your role on this server can't do that"));
+    }
+    Ok(me)
+}
+
+/// The same, for a change.
+fn allowed(hub: &Hub, headers: &HeaderMap, what: Can) -> Result<accounts::Me, Fail> {
+    let me = staff(hub, headers)?;
+    need(&me, what)?;
     check_rate(hub, &format!("{} changes", me.name))?;
     Ok(me)
 }
 
-/// Admins act on members, and the owner on admins too. Nobody acts on an owner or themselves.
+fn need(me: &accounts::Me, what: Can) -> Result<(), Fail> {
+    match me.role.may(what) {
+        true => Ok(()),
+        false => Err(fail(StatusCode::FORBIDDEN, "your role on this server can't do that")),
+    }
+}
+
+/// Someone this person may act on: never an equal, an owner or themselves.
 fn target(db: &Connection, me: &accounts::Me, name: &str) -> Result<(Role, State), Fail> {
     if me.name == name {
         return Err(fail(StatusCode::BAD_REQUEST, "you can't do that to yourself"));
@@ -244,21 +431,33 @@ fn target(db: &Connection, me: &accounts::Me, name: &str) -> Result<(Role, State
         return Err(fail(StatusCode::NOT_FOUND, "nobody here has that name"));
     }
     let (role, state) = of(db, name)?;
-    if role >= me.role {
-        return Err(fail(StatusCode::FORBIDDEN, format!("{name} is an {}, so you can't change that", text(role))));
+    if !me.role.above(&role) {
+        return Err(fail(StatusCode::FORBIDDEN, format!("{name}'s role ({}) isn't below yours, so you can't change that", role.name)));
     }
     Ok((role, state))
 }
 
 /// Everything the Server page shows.
 async fn server(Extract(hub): Extract<App>, headers: HeaderMap) -> Result<Json<Value>, Fail> {
-    let me = signed_in(&hub, &headers)?;
-    if me.role < Role::Admin {
-        return Err(fail(StatusCode::FORBIDDEN, "only an admin of this server can do that"));
-    }
+    let me = staff(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
     let mut everyone = people(&db)?;
-    let reports = people::reports(&db)?;
+    let roles = roles(&db)?;
+    // Emails are for those who decide who is here.
+    let emails = [Can::Add, Can::Suspend, Can::Remove, Can::Roles].into_iter().any(|c| me.role.may(c));
+    for p in &mut everyone {
+        let name = p["name"].as_str().unwrap_or_default().to_string();
+        p["profile"] = json!(profiles::brief(&db, &name)?);
+        p["below"] = json!(name != me.name && roles.iter().any(|(r, _)| p["role"] == r.name.as_str() && me.role.above(r)));
+        if !emails {
+            p["email"] = Value::Null;
+        }
+    }
+    let roles: Vec<Value> = roles
+        .iter()
+        .map(|(r, n)| json!({ "name": r.name, "can": r.can, "people": n, "below": me.role.is_owner() || me.role.above(r) }))
+        .collect();
+    let reports = if me.role.may(Can::Reports) { people::reports(&db)? } else { vec![] };
     let log: Vec<Value> = db
         .prepare("SELECT ts,who,what,about FROM audit ORDER BY id DESC LIMIT 50")?
         .query_map([], |r| {
@@ -271,31 +470,64 @@ async fn server(Extract(hub): Extract<App>, headers: HeaderMap) -> Result<Json<V
     for p in &mut everyone {
         p["online"] = json!(p["name"].as_str().is_some_and(|n| conns.contains_key(n)));
     }
-    Ok(Json(json!({ "people": everyone, "reports": reports, "rules": rules, "log": log })))
+    Ok(Json(json!({ "people": everyone, "reports": reports, "rules": rules, "roles": roles, "can": me.role.can, "log": log })))
 }
 
 #[derive(Deserialize)]
 struct SetRole {
     name: String,
-    role: Role,
+    role: String,
 }
 
 async fn role(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<SetRole>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Owner)?;
+    let me = allowed(&hub, &headers, Can::Roles)?;
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction()?;
+    let role = role_named(&tx, &q.role)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("there is no role called {}", q.role)))?;
     // An owner can step down, or change another, as long as one is left.
     if !exists(&tx, &q.name)? {
         return Err(fail(StatusCode::NOT_FOUND, "nobody here has that name"));
     }
-    if q.role != Role::Member && of(&tx, &q.name)?.1 != State::Ok {
+    if !me.role.is_owner() {
+        target(&tx, &me, &q.name)?;
+        if !me.role.above(&role) {
+            return Err(fail(StatusCode::FORBIDDEN, "you can only give a role that can do less than yours"));
+        }
+    }
+    if role.name != MEMBER && of(&tx, &q.name)?.1 != State::Ok {
         return Err(fail(StatusCode::BAD_REQUEST, "approve or restore them first"));
     }
-    if q.role != Role::Owner && is_last_owner(&tx, &q.name)? {
+    if !role.is_owner() && is_last_owner(&tx, &q.name)? {
         return Err(fail(StatusCode::BAD_REQUEST, "make someone else an owner first; the server needs one"));
     }
-    set_role(&tx, &q.name, q.role)?;
-    log(&tx, &me.name, &format!("made {}", text(q.role)), &q.name)?;
+    set_role(&tx, &q.name, &role.name)?;
+    log(&tx, &me.name, &format!("made {}", role.name), &q.name)?;
+    tx.commit()?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Define {
+    name: String,
+    #[serde(default)]
+    can: BTreeSet<Can>,
+    #[serde(default)]
+    new: bool,
+    #[serde(default)]
+    delete: bool,
+}
+
+/// What roles can do is for owners alone: anyone else could give themselves more.
+async fn change_role(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Define>) -> Result<Json<Value>, Fail> {
+    let me = allowed(&hub, &headers, Can::Roles)?;
+    if !me.role.is_owner() {
+        return Err(fail(StatusCode::FORBIDDEN, "only an owner can change what roles can do"));
+    }
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let done = if q.delete { delete_role(&tx, &q.name) } else { define(&tx, &q.name, q.can, q.new) };
+    done.map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
+    log(&tx, &me.name, if q.delete { "deleted the role" } else if q.new { "added the role" } else { "changed the role" }, &q.name)?;
     tx.commit()?;
     Ok(Json(json!({})))
 }
@@ -308,10 +540,12 @@ struct SetState {
 }
 
 async fn state(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<SetState>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Admin)?;
+    let me = staff(&hub, &headers)?;
+    check_rate(&hub, &format!("{} changes", me.name))?;
     {
         let db = hub.db.lock().unwrap();
         let (_, before) = target(&db, &me, &q.name)?;
+        need(&me, if before == State::Waiting && q.state == State::Ok { Can::Add } else { Can::Suspend })?;
         let what = match (before, q.state) {
             (_, State::Waiting) => return Err(fail(StatusCode::BAD_REQUEST, "the state can be ok or suspended")),
             (State::Waiting, State::Ok) => "approved",
@@ -335,11 +569,16 @@ struct Person {
 }
 
 async fn remove(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Admin)?;
+    let me = staff(&hub, &headers)?;
+    check_rate(&hub, &format!("{} changes", me.name))?;
     {
         let mut db = hub.db.lock().unwrap();
         let tx = db.transaction()?;
-        target(&tx, &me, &q.name)?;
+        let (_, before) = target(&tx, &me, &q.name)?;
+        // Whoever can approve someone waiting can turn them away.
+        if !(before == State::Waiting && me.role.may(Can::Add)) {
+            need(&me, Can::Remove)?;
+        }
         people::bar(&tx, &q.name)?;
         let around = people::visible(&tx, &q.name)?;
         remove_everywhere(&tx, &q.name)?;
@@ -359,12 +598,14 @@ pub fn remove_everywhere(db: &Connection, name: &str) -> Result<usize> {
     rooms::forget(db, name)?;
     people::forget(db, name)?;
     friends::forget(db, name)?;
+    profiles::forget(db, name)?;
+    waiting::forget(db, name)?;
     forget(db, name)?;
     Ok(gone)
 }
 
 async fn change_rules(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Rules>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Owner)?;
+    let me = allowed(&hub, &headers, Can::Rules)?;
     let db = hub.db.lock().unwrap();
     let before = rules(&db)?;
     set_rules(&db, q).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -376,9 +617,9 @@ async fn change_rules(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): J
     Ok(Json(json!({})))
 }
 
-/// A one-time link for someone the admin names, which also works on a server without Google sign-in.
+/// A one-time link for someone they name, which also works on a server without Google sign-in.
 async fn invite(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Person>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Admin)?;
+    let me = allowed(&hub, &headers, Can::Add)?;
     if !valid_name(&q.name) {
         return Err(fail(StatusCode::BAD_REQUEST, "names are 1-24 characters of a-z, 0-9, - or _"));
     }
@@ -397,7 +638,7 @@ struct Settled {
 }
 
 async fn settle(Extract(hub): Extract<App>, headers: HeaderMap, Json(q): Json<Settled>) -> Result<Json<Value>, Fail> {
-    let me = at_least(&hub, &headers, Role::Admin)?;
+    let me = allowed(&hub, &headers, Can::Reports)?;
     let db = hub.db.lock().unwrap();
     let about: Option<String> = db.query_row("DELETE FROM reports WHERE id=?1 RETURNING whom", [q.id], |r| r.get(0)).optional()?;
     if let Some(about) = about {
@@ -410,6 +651,7 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/server", get(server))
         .route("/api/server/role", post(role))
+        .route("/api/server/roles", post(change_role))
         .route("/api/server/state", post(state))
         .route("/api/server/remove", post(remove))
         .route("/api/server/rules", post(change_rules))
@@ -428,7 +670,7 @@ mod tests {
         for (sub, name) in [("1", "ann"), ("2", "bob")] {
             accounts::create(&db, sub, "x@x.com", name).unwrap();
         }
-        set_role(&db, "ann", Role::Admin).unwrap();
+        set_role(&db, "ann", ADMIN).unwrap();
         let go = |joining: Joining, domains: &[&str], inviter: &str, email: &str| {
             set_rules(&db, Rules { joining, domains: domains.iter().map(|d| d.to_string()).collect(), ..Default::default() }).unwrap();
             admission(&db, inviter, email).ok()
@@ -449,8 +691,48 @@ mod tests {
         db.execute("UPDATE rules SET body='{\"joining\":\"whatever\"}'", []).unwrap();
         assert!(admission(&db, "ann", "a@b.com").is_err());
         assert!(!is_last_owner(&db, "ann").unwrap());
-        set_role(&db, "ann", Role::Owner).unwrap();
+        set_role(&db, "ann", OWNER).unwrap();
         assert!(is_last_owner(&db, "ann").unwrap());
+        drop(db);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roles_carry_over_and_nobody_touches_an_equal() {
+        let dir = std::env::temp_dir().join(format!("crosstalk-roles-{}", random_hex(4)));
+        let db = open_db(&dir).unwrap();
+        // As a server from before permissions left it.
+        db.execute_batch(
+            r#"DROP TABLE roles; INSERT INTO rules VALUES(1,'{"joining":"approval","domains":[],"rooms":"admin","everyone":true}');
+               INSERT INTO standing(name,role) VALUES('ann','owner'),('bob','admin');"#,
+        )
+        .unwrap();
+        upgrade(&db).unwrap();
+        upgrade(&db).unwrap();
+        assert_eq!(rules(&db).unwrap(), Rules { joining: Joining::Approval, domains: vec![], everyone: true });
+        let role = |n: &str| of(&db, n).unwrap().0;
+        assert!(role("ann").is_owner() && role("bob").may(Can::Rooms) && role("bob").may(Can::Remove) && !role("bob").may(Can::Rules));
+        assert!(!role("cat").may(Can::Rooms) && role("cat").may(Can::Direct) && !role("cat").runs());
+
+        define(&db, "Greeter", [Can::Add].into(), true).unwrap();
+        define(&db, "Judge", [Can::Reports, Can::Rules].into(), true).unwrap();
+        let named = |n: &str| role_named(&db, n).unwrap().unwrap();
+        assert!(named(OWNER).above(&named(ADMIN)) && !named(OWNER).above(&named(OWNER)));
+        assert!(named(ADMIN).above(&named("Greeter")) && !named("Greeter").above(&named(ADMIN)) && !named(ADMIN).above(&named(ADMIN)));
+        assert!(!named(ADMIN).above(&named("Judge")) && !named("Judge").above(&named("Greeter")));
+        assert!(named("Greeter").above(&named(MEMBER)) && !named(MEMBER).above(&named(MEMBER)));
+
+        assert!(define(&db, "greeter", [].into(), true).is_err(), "the same name in other letters");
+        assert!(define(&db, "Owner", [].into(), true).is_err() && define(&db, OWNER, [].into(), false).is_err());
+        assert!(define(&db, MEMBER, [Can::Remove].into(), false).is_err() && define(&db, "Member", [Can::Remove].into(), false).is_err());
+        assert!(define(&db, "<b>", [].into(), true).is_err() && define(&db, "nope", [].into(), false).is_err());
+        assert!(delete_role(&db, ADMIN).is_err() && delete_role(&db, "Admin").is_err());
+        set_role(&db, "cat", "Greeter").unwrap();
+        delete_role(&db, "Greeter").unwrap();
+        assert_eq!(role("cat").name, MEMBER);
+        // A role that has gone missing is damage, never a way to more.
+        set_role(&db, "cat", "Greeter").unwrap();
+        assert!(of(&db, "cat").is_err());
         drop(db);
         std::fs::remove_dir_all(dir).ok();
     }

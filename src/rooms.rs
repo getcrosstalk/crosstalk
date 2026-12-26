@@ -6,6 +6,7 @@
 
 use super::people::caller;
 use super::*;
+use serde::Serialize;
 
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS rooms(name TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL);
@@ -23,6 +24,15 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if db.prepare("SELECT part FROM members").is_err() {
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE members ADD COLUMN part TEXT NOT NULL DEFAULT 'member';
+             ALTER TABLE rooms ADD COLUMN adding TEXT NOT NULL DEFAULT 'member';
+             ALTER TABLE rooms ADD COLUMN files TEXT NOT NULL DEFAULT 'member';
+             COMMIT;",
+        )?;
+    }
     // Rooms could share a session at first. The first room keeps it.
     db.execute_batch(
         "UPDATE members SET session='', folder='' WHERE session<>''
@@ -34,9 +44,55 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
 const ROOMS_PER_OWNER: i64 = 20;
 const PEOPLE_PER_ROOM: usize = 20;
 
+/// Someone's role in one room. It says nothing about the server or other rooms.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Part {
+    /// Reads, and can't send.
+    Reader,
+    Member,
+    /// Also adds and removes people below them.
+    Manager,
+    Owner,
+}
+
+/// A damaged word never lets anyone do more.
+fn part(word: String, strictest: Part) -> Part {
+    serde_json::from_value(Value::String(word)).unwrap_or(strictest)
+}
+
+/// Where someone stands in a room, and the lowest role there that can add people and send files.
+pub struct Place {
+    pub owner: String,
+    pub part: Part,
+    pub adding: Part,
+    pub files: Part,
+}
+
+/// None if they aren't in it.
+pub fn place(db: &Connection, room: &str, who: &str) -> rusqlite::Result<Option<Place>> {
+    db.query_row(
+        "SELECT r.owner,m.part,r.adding,r.files FROM rooms r JOIN members m ON m.room=r.name WHERE r.name=?1 AND m.name=?2",
+        [room, who],
+        |r| {
+            let owner: String = r.get(0)?;
+            let part = if owner == who { Part::Owner } else { part(r.get(1)?, Part::Reader) };
+            Ok(Place { owner, part, adding: self::part(r.get(2)?, Part::Owner), files: self::part(r.get(3)?, Part::Owner) })
+        },
+    )
+    .optional()
+}
+
+/// Whether someone can bring others into a room.
+pub fn may_add(db: &Connection, room: &str, who: &str) -> rusqlite::Result<bool> {
+    Ok(place(db, room, who)?.is_some_and(|p| p.part >= p.adding))
+}
+
 pub struct Room {
     pub name: String,
     pub owner: String,
+    pub adding: Part,
+    pub files: Part,
     pub members: Vec<Member>,
 }
 
@@ -45,25 +101,31 @@ pub struct Member {
     pub session: String,
     pub folder: String,
     pub level: Safeguard,
+    pub part: Part,
 }
 
 /// The rooms `who` belongs to.
 pub fn of(db: &Connection, who: &str) -> rusqlite::Result<Vec<Room>> {
     let mut rooms = db
-        .prepare("SELECT r.name,r.owner FROM rooms r JOIN members m ON m.room=r.name WHERE m.name=?1 ORDER BY r.name")?
-        .query_map([who], |r| Ok(Room { name: r.get(0)?, owner: r.get(1)?, members: vec![] }))?
+        .prepare("SELECT r.name,r.owner,r.adding,r.files FROM rooms r JOIN members m ON m.room=r.name WHERE m.name=?1 ORDER BY r.name")?
+        .query_map([who], |r| {
+            Ok(Room { name: r.get(0)?, owner: r.get(1)?, adding: part(r.get(2)?, Part::Owner), files: part(r.get(3)?, Part::Owner), members: vec![] })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for room in &mut rooms {
         room.members = members(db, &room.name)?;
+        for m in room.members.iter_mut().filter(|m| m.name == room.owner) {
+            m.part = Part::Owner;
+        }
     }
     Ok(rooms)
 }
 
 fn members(db: &Connection, room: &str) -> rusqlite::Result<Vec<Member>> {
-    db.prepare("SELECT name,session,folder,level FROM members WHERE room=?1 ORDER BY name")?
+    db.prepare("SELECT name,session,folder,level,part FROM members WHERE room=?1 ORDER BY name")?
         .query_map([room], |r| {
             let level: String = r.get(3)?;
-            Ok(Member { name: r.get(0)?, session: r.get(1)?, folder: r.get(2)?, level: level.parse().unwrap_or_default() })
+            Ok(Member { name: r.get(0)?, session: r.get(1)?, folder: r.get(2)?, level: level.parse().unwrap_or_default(), part: part(r.get(4)?, Part::Reader) })
         })?
         .collect()
 }
@@ -144,11 +206,10 @@ async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
     }
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction()?;
-    if standing::of(&tx, &me.name)?.0 < standing::rules(&tx)?.rooms {
-        return Err(fail(StatusCode::FORBIDDEN, "on this server only admins make rooms; ask one to make it and add you"));
+    if !standing::of(&tx, &me.name)?.0.may(standing::Can::Rooms) {
+        return Err(fail(StatusCode::FORBIDDEN, "your role on this server can't make rooms; ask someone who can to make it and add you"));
     }
-    let owned: i64 = tx.query_row("SELECT COUNT(*) FROM rooms WHERE owner=?1", [&me.name], |r| r.get(0))?;
-    if owned >= ROOMS_PER_OWNER {
+    if owned(&tx, &me.name)? >= ROOMS_PER_OWNER {
         return Err(refuse("you have 20 rooms already; close one first"));
     }
     if tx.execute("INSERT OR IGNORE INTO rooms(name,owner,created) VALUES(?1,?2,?3)", params![q.room, me.name, now()])? == 0 {
@@ -166,38 +227,50 @@ async fn create(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
     Ok(Json(json!({})))
 }
 
-/// The room's owner, provided `me` is a member.
-fn owner_of(db: &Connection, room: &str, me: &str) -> Result<String, Fail> {
-    db.query_row(
-        "SELECT r.owner FROM rooms r JOIN members m ON m.room=r.name WHERE r.name=?1 AND m.name=?2",
-        [room, me],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| fail(StatusCode::NOT_FOUND, "you are not in that room"))
+fn owned(db: &Connection, who: &str) -> rusqlite::Result<i64> {
+    db.query_row("SELECT COUNT(*) FROM rooms WHERE owner=?1", [who], |r| r.get(0))
+}
+
+fn here(db: &Connection, room: &str, me: &str) -> Result<Place, Fail> {
+    place(db, room, me)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "you are not in that room"))
+}
+
+fn forbid<T>(why: &str) -> Result<T, Fail> {
+    Err(fail(StatusCode::FORBIDDEN, why))
+}
+
+pub fn who_adds(adding: Part) -> &'static str {
+    if adding == Part::Owner { "in this room only its owner can add people" } else { "in this room your role can't add people" }
 }
 
 async fn add(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
     let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
-    owner_of(&db, &q.room, &me.name)?;
+    let p = here(&db, &q.room, &me.name)?;
+    if p.part < p.adding {
+        return forbid(who_adds(p.adding));
+    }
     join_room(&db, &q.room, &q.name, &me.name)?;
     push(&hub, &db, &[q.name])?;
     Ok(Json(json!({})))
 }
 
-/// The owner can remove anyone else; a member can remove only themselves.
+/// Owners and managers can remove people below them; anyone else only themselves.
 async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
     let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
-    let owner = owner_of(&db, &q.room, &me.name)?;
-    if q.name == owner {
-        return Err(refuse("the owner cannot leave; close the room instead"));
+    let p = here(&db, &q.room, &me.name)?;
+    if q.name == p.owner {
+        return Err(refuse("the owner cannot leave; hand the room to someone else first, or close it"));
     }
-    if owner != me.name && q.name != me.name {
-        return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can remove others"));
+    if q.name != me.name {
+        let theirs = place(&db, &q.room, &q.name)?.map(|t| t.part);
+        if p.part < Part::Manager || theirs.is_some_and(|t| t >= p.part) {
+            return forbid("your role in this room can't remove them");
+        }
     }
     db.execute("DELETE FROM members WHERE room=?1 AND name=?2", [&q.room, &q.name])?;
+    waiting::left_room(&db, &q.room, &q.name)?;
     // Someone put out of a room must not come back with a link they saw while in it.
     db.execute("DELETE FROM referrals WHERE room=?1 AND (who=?2 OR ?3)", params![q.room, q.name, q.name != me.name])?;
     push(&hub, &db, &[q.name])?;
@@ -207,12 +280,82 @@ async fn remove(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change
 async fn close(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Change>) -> Result<Json<Value>, Fail> {
     let me = caller(&hub, &headers)?;
     let db = hub.db.lock().unwrap();
-    if owner_of(&db, &q.room, &me.name)? != me.name {
-        return Err(fail(StatusCode::FORBIDDEN, "only the room's owner can close it"));
+    if here(&db, &q.room, &me.name)?.part != Part::Owner {
+        return forbid("only the room's owner can close it");
     }
     let names: Vec<String> = members(&db, &q.room)?.into_iter().map(|m| m.name).collect();
     delete(&db, &q.room)?;
     push(&hub, &db, &names)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Control {
+    room: String,
+    #[serde(default)]
+    name: String,
+    part: Option<Part>,
+    adding: Option<Part>,
+    files: Option<Part>,
+}
+
+/// Who can do what in a room is for people to decide, so none of it can be changed by an AI.
+fn by_hand(hub: &Hub, headers: &HeaderMap) -> Result<String, Fail> {
+    let me = caller(hub, headers)?;
+    if !me.website {
+        return forbid("roles in a room change on the website only");
+    }
+    Ok(me.name)
+}
+
+async fn set_part(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Control>) -> Result<Json<Value>, Fail> {
+    let me = by_hand(&hub, &headers)?;
+    let part = q.part.ok_or_else(|| refuse("choose a role"))?;
+    let db = hub.db.lock().unwrap();
+    let mine = here(&db, &q.room, &me)?.part;
+    let theirs = place(&db, &q.room, &q.name)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "they are not in that room"))?.part;
+    if mine < Part::Manager || theirs >= mine || part >= mine {
+        return forbid("you can only change someone below you, to a role below yours");
+    }
+    db.execute("UPDATE members SET part=?3 WHERE room=?1 AND name=?2", params![q.room, q.name, standing::text(part)])?;
+    Ok(Json(json!({})))
+}
+
+async fn set_rules(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Control>) -> Result<Json<Value>, Fail> {
+    let me = by_hand(&hub, &headers)?;
+    let db = hub.db.lock().unwrap();
+    let p = here(&db, &q.room, &me)?;
+    if p.part != Part::Owner {
+        return forbid("only the room's owner can change this");
+    }
+    let (adding, files) = (q.adding.unwrap_or(p.adding), q.files.unwrap_or(p.files));
+    if adding == Part::Reader || files == Part::Reader {
+        return Err(refuse("someone who only reads can't do that"));
+    }
+    db.execute("UPDATE rooms SET adding=?2, files=?3 WHERE name=?1", params![q.room, standing::text(adding), standing::text(files)])?;
+    Ok(Json(json!({})))
+}
+
+/// The room goes to someone else in it, and whoever had it stays as a manager.
+async fn hand_over(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Control>) -> Result<Json<Value>, Fail> {
+    let me = by_hand(&hub, &headers)?;
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction()?;
+    if here(&tx, &q.room, &me)?.part != Part::Owner {
+        return forbid("only the room's owner can hand it over");
+    }
+    if q.name == me || place(&tx, &q.room, &q.name)?.is_none() {
+        return Err(refuse("choose someone else in the room"));
+    }
+    if people::hidden(&tx, &me)?.contains(&q.name) || standing::of(&tx, &q.name)?.1 != standing::State::Ok {
+        return Err(refuse("they can't take this room at the moment"));
+    }
+    if owned(&tx, &q.name)? >= ROOMS_PER_OWNER {
+        return Err(refuse("they have 20 rooms already"));
+    }
+    tx.execute("UPDATE rooms SET owner=?2 WHERE name=?1", [&q.room, &q.name])?;
+    tx.execute("UPDATE members SET part=CASE name WHEN ?2 THEN 'manager' ELSE 'member' END WHERE room=?1 AND name IN (?2,?3)", [&q.room, &me, &q.name])?;
+    tx.commit()?;
     Ok(Json(json!({})))
 }
 
@@ -268,7 +411,7 @@ async fn choose(State(hub): State<App>, headers: HeaderMap, Json(q): Json<Choice
     let me = caller(&hub, &headers)?;
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction()?;
-    owner_of(&tx, &q.room, &me.name)?;
+    here(&tx, &q.room, &me.name)?;
     sit(&hub, &tx, &me.name, &q.room, &q.session, q.level.filter(|_| me.website))?;
     tx.commit()?;
     push(&hub, &db, &[me.name])?;
@@ -320,4 +463,7 @@ pub fn routes() -> Router<App> {
         .route("/api/rooms/remove", post(remove))
         .route("/api/rooms/close", post(close))
         .route("/api/rooms/choose", post(choose))
+        .route("/api/rooms/part", post(set_part))
+        .route("/api/rooms/rules", post(set_rules))
+        .route("/api/rooms/owner", post(hand_over))
 }

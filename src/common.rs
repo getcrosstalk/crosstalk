@@ -45,8 +45,13 @@ pub struct Peer {
 pub struct SendResult {
     pub id: i64,
     pub delivered: Vec<String>,
-    /// Offline or unreachable. The message was dropped for these people.
+    /// Offline or busy. It arrives when their computer is ready.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    /// These people won't get it.
     pub dropped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// An open agent session, as its owner sees it on the website.

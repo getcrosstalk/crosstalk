@@ -55,9 +55,12 @@ Hub owner:
   crosstalk hub revoke <name> [--data DIR]
   crosstalk hub link <name> <google-email> [owner] [--data DIR]
   crosstalk hub people [--data DIR]                            everyone here, with their role and state
-  crosstalk hub role <name> member|admin|owner [--data DIR]
+  crosstalk hub role <name> <role> [--data DIR]                member, admin, owner or a role you made
+  crosstalk hub roles [add|delete <role>]                      every role, and what it can do
+  crosstalk hub roles <role> <permission> on|off
+  crosstalk hub reports [dismiss <number>]                     what people have reported
   crosstalk hub suspend <name> [--data DIR]                    undo, or approve someone waiting, with restore
-  crosstalk hub rules [joining open|approval|admins|closed]    who can join; also domains, rooms and everyone
+  crosstalk hub rules [joining open|approval|admins|closed]    who can join; also domains and everyone
 
 Used by AI clients: crosstalk mcp, crosstalk hook <event>, crosstalk daemon";
 
@@ -213,6 +216,12 @@ async fn hub_command(mut args: Vec<String>) -> Result<()> {
         ["link", name, email, "owner"] => hub::link(&data, name, email, true)?,
         ["people"] => println!("{}", hub::list(&data)?),
         ["role", name, role] => hub::role(&data, name, role)?,
+        ["roles"] => println!("{}", hub::roles(&data, None)?),
+        ["roles", "add", role] => println!("{}", hub::roles(&data, Some(hub::RoleChange::Add(role)))?),
+        ["roles", "delete", role] => println!("{}", hub::roles(&data, Some(hub::RoleChange::Delete(role)))?),
+        ["roles", role, what, on @ ("on" | "off")] => println!("{}", hub::roles(&data, Some(hub::RoleChange::Allow(role, what, on == "on")))?),
+        ["reports"] => println!("{}", hub::reports(&data, None)?),
+        ["reports", "dismiss", id] => println!("{}", hub::reports(&data, Some(id))?),
         ["suspend", name] => hub::suspend(&data, name, true)?,
         ["restore" | "approve", name] => hub::suspend(&data, name, false)?,
         ["rules"] => println!("{}", hub::rules(&data, None)?),

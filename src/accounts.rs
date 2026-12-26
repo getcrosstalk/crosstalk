@@ -10,7 +10,7 @@
 //! signs people in with a one-time link from their own connected computer.
 
 use super::*;
-use super::standing::{Role, State as Standing};
+use super::standing::{Can, Role, State as Standing};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 
 const SESSION_SECONDS: u64 = 30 * 86_400;
@@ -54,7 +54,7 @@ struct Claims {
     sub: String,
     email: String,
     email_verified: bool,
-    /// Only used to suggest a name. It isn't stored.
+    /// Only used to suggest names. It isn't stored unless the person keeps it as theirs.
     #[serde(default)]
     given_name: String,
 }
@@ -154,7 +154,7 @@ fn admit(db: &Connection, sub: &str, email: &str, invite: Option<&str>) -> Resul
         params![sub, email, name, owner, now()],
     )?;
     if added == 1 && owner {
-        standing::set_role(db, &name, Role::Owner)?;
+        standing::set_role(db, &name, standing::OWNER)?;
     }
     Ok((added == 1).then_some(name))
 }
@@ -244,8 +244,10 @@ pub(super) async fn claim_link(State(hub): State<App>, headers: HeaderMap) -> Re
 struct SignIn {
     credential: String,
     invite: Option<String>,
-    /// What someone new wants to be called.
+    /// The username someone new wants.
     name: Option<String>,
+    /// And the name people see.
+    display: Option<String>,
 }
 
 async fn sign_in(State(hub): State<App>, Json(q): Json<SignIn>) -> Result<Response, Fail> {
@@ -261,8 +263,14 @@ async fn sign_in(State(hub): State<App>, Json(q): Json<SignIn>) -> Result<Respon
         if admit(&db, &claims.sub, &claims.email, q.invite.as_deref())?.is_none() {
             let who = people::Newcomer { sub: &claims.sub, email: &claims.email, first_name: &claims.given_name };
             match people::sign_up(&db, &who, q.invite.as_deref().unwrap_or(""), q.name.as_deref())? {
-                people::SignUp::Done => {}
-                people::SignUp::NeedsName(name) => return Ok(Json(json!({ "choose_name": name })).into_response()),
+                people::SignUp::Done => {
+                    if let (Some(name), Some(display)) = (&q.name, q.display) {
+                        profiles::set(&db, name, profiles::Profile { display, ..Default::default() })?;
+                    }
+                }
+                people::SignUp::NeedsName(name) => {
+                    return Ok(Json(json!({ "choose_name": name, "display": claims.given_name })).into_response())
+                }
                 people::SignUp::NoLink => {
                     return Err(fail(StatusCode::FORBIDDEN, "This Google account isn't on Crosstalk yet. Open a friend's invite link to join."))
                 }
@@ -346,7 +354,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     let blocked = people::blocked_by(&db, &me.name)?;
     let (joined_rooms, used) = (rooms::of(&db, &me.name)?, rooms::used(&db, &me.name)?);
     // A server that doesn't know its own address, or has no Google sign-in, works without links.
-    let link = match hub.google.on() && standing::can_bring(&db, me.role)? {
+    let link = match hub.google.on() && standing::can_bring(&db, &me.role)? {
         true => people::referral_link(&hub, &db, &me.name, "", false).ok(),
         false => None,
     };
@@ -355,12 +363,28 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
     let levels = friends::levels(&db, &me.name)?;
     let (asked, asking) = (friends::asked(&db, &me.name)?, friends::asking(&db, &me.name)?);
     let no_computer = people::without_computer(&db, &me.name)?;
-    // What the menu counts for an admin.
-    let todo: Option<i64> = (me.role >= Role::Admin)
+    let (activity, busy) = activity(&db, &me.name)?;
+    // What the menu counts for whoever deals with it, where that happens on the website.
+    let runs = me.role.runs() && !hub.hosted;
+    let todo: Option<i64> = runs
         .then(|| {
-            db.query_row("SELECT (SELECT COUNT(*) FROM reports) + (SELECT COUNT(*) FROM standing WHERE state='waiting')", [], |r| r.get(0))
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM reports WHERE ?1) + (SELECT COUNT(*) FROM standing WHERE state='waiting' AND ?2)",
+                [me.role.may(Can::Reports), me.role.may(Can::Add)],
+                |r| r.get(0),
+            )
         })
         .transpose()?;
+    // Whole profiles for people they can reach. Of anyone else on the page, only what they go by.
+    let mut profiles = serde_json::Map::new();
+    let met = asked.iter().chain(&brought).filter_map(|p| p["name"].as_str());
+    for name in met.chain(joined_rooms.iter().flat_map(|r| r.members.iter().map(|m| m.name.as_str()))) {
+        profiles.insert(name.into(), json!(profiles::brief(&db, name)?));
+    }
+    for name in names.iter().chain(&no_computer).chain([&me.name]) {
+        profiles.insert(name.clone(), json!(profiles::of(&db, name)?));
+    }
+    let due = waiting::count(&db, &me.name)?;
     drop(db);
     let conns = hub.conns.lock().unwrap();
     let person = |name: &str| {
@@ -376,6 +400,7 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
         c.sessions.iter().map(with_room).collect::<Vec<_>>()
     }));
     computer["unread"] = json!(mine.map(|c| &c.unread));
+    computer["waiting"] = json!(due);
     computer["limit"] = json!(mine.and_then(|c| c.limit));
     computer["answers"] = json!(mine.and_then(|c| c.answers));
     computer["per_friend"] = json!(mine.map(|c| c.per_friend));
@@ -402,19 +427,23 @@ async fn me(State(hub): State<App>, headers: HeaderMap) -> Result<Json<Value>, F
                     // Their other chats don't see this room, so only the chosen one counts.
                     p["listening"] = json!(conns.get(&m.name).is_some_and(|c| awake(c, &m.session)));
                     p["chat"] = json!(!m.session.is_empty());
+                    p["part"] = json!(m.part);
                     // What applies is the lower of the room's level and their computer's limit.
                     p["level"] = json!(conns.get(&m.name).and_then(|c| c.limit).map(|l| l.min(m.level)));
                     p
                 })
                 .collect();
-            json!({ "name": r.name, "owner": r.owner, "members": members,
+            json!({ "name": r.name, "owner": r.owner, "members": members, "part": seat.map(|m| m.part), "adding": r.adding, "files": r.files,
                 "session": seat.map(|m| &m.session), "folder": seat.map(|m| &m.folder), "level": seat.map(|m| m.level) })
         })
         .collect();
-    Ok(Json(json!({ "name": me.name, "email": email, "since": me.since, "role": me.role, "state": me.standing, "joined": joined,
+    Ok(Json(json!({ "name": me.name, "email": email, "since": me.since, "state": me.standing, "joined": joined,
+        // On a hosted server nobody has a part in running it here, so there is no role to show.
+        "role": if hub.hosted { standing::MEMBER } else { &me.role.name }, "runs": runs, "can": me.role.everyday(), "profiles": profiles,
         "computer": computer, "people": people, "rooms": rooms, "blocked": blocked, "link": link, "brought": brought,
         "answers": chosen.answers, "takes_requests": chosen.requests, "vet": chosen.vet, "requests": asked, "sent": asking,
-        "can_make_rooms": me.role >= rules.rooms, "everyone": rules.everyone, "google": hub.google.on(), "todo": todo })))
+        "everyone": rules.everyone, "google": hub.google.on(), "todo": todo,
+        "activity": activity, "busy": busy })))
 }
 
 /// Forgets the computer's key. Rooms and friends stay for the next one.
@@ -455,12 +484,12 @@ async fn export(State(hub): State<App>, headers: HeaderMap) -> Result<Response, 
         .into_iter()
         .filter_map(|r| {
             let seat = r.members.into_iter().find(|m| m.name == me.name)?;
-            Some(json!({ "room": r.name, "owner": r.owner, "folder": seat.folder, "level": seat.level }))
+            Some(json!({ "room": r.name, "owner": r.owner, "role": seat.part, "folder": seat.folder, "level": seat.level }))
         })
         .collect();
     let chosen = people::preferences(&db, &me.name)?;
     let all = json!({
-        "name": me.name, "email": me.email, "joined": me.since, "role": me.role, "state": me.standing,
+        "name": me.name, "email": me.email, "joined": me.since, "role": me.role.name, "state": me.standing, "profile": profiles::of(&db, &me.name)?,
         "settings": { "answers": chosen.answers, "friend_requests": chosen.requests, "approve_link_users": chosen.vet },
         "friends": people::friends(&db, &me.name)?, "friend_levels": friends::levels(&db, &me.name)?,
         "requests_received": friends::asked(&db, &me.name)?, "requests_sent": friends::asking(&db, &me.name)?,
@@ -564,7 +593,7 @@ mod tests {
         // Ann signed in with links before there was Google. Her Google account takes over.
         create(&db, "local:ann", "", "ann").unwrap();
         assert_eq!(go("1", "a@X.com", None).as_deref(), Some("ann"));
-        assert_eq!(standing::of(&db, "ann").unwrap().0, Role::Owner);
+        assert!(standing::of(&db, "ann").unwrap().0.is_owner());
         db.execute("INSERT INTO invites VALUES(?1,'bob',?2)", params![sha256_hex("c"), now() + 60]).unwrap();
         assert_eq!(go("2", "b@x.com", Some("c")).as_deref(), Some("bob"));
         // The same invite cannot give a second Google account bob's name.
