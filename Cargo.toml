@@ -15,16 +15,16 @@ hub = ["dep:rusqlite", "dep:jsonwebtoken", "dep:pulldown-cmark"]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", features = ["sink"] }
-getrandom = "0.3"
+getrandom = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.27"
+tokio-tungstenite = "0.29"
 
 # Mac and Windows use the system's TLS. Linux uses rustls so a server needs no OpenSSL headers.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
